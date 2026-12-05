@@ -159,8 +159,13 @@ with tempfile.TemporaryDirectory() as work:
     exact, fuzzy = list(csv.DictReader(raw.splitlines()))
     assert (exact['scans'], exact['map_points'], exact['extra']) == ('3', '3', '1')
     assert (fuzzy['map_points'], fuzzy['missing'], fuzzy['extra']) == ('2', '0', '0')
+    converter = Path(replay).with_name('revisit_input.py')
+    frame_command = [sys.executable, converter, directory / 'capture', metadata, '--stride', '13']
+    assert subprocess.check_output(frame_command) == framed([points(0.0), [], points(0.002, 1.0)])
     metadata.write_text('[2]')
     assert subprocess.run(command, capture_output=True).returncode
+    invalid = subprocess.run(frame_command, capture_output=True)
+    assert invalid.returncode and not invalid.stdout
 
     reference = directory / 'reference'
     received = directory / 'received'

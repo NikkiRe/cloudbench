@@ -2,39 +2,19 @@
 
 import argparse
 import csv
-import json
 import math
 import os
 import statistics
-import struct
 import sys
 from pathlib import Path
 
 from map_quality import XYZ_TAG, compare, load_points
 from map_replay import FUSED_FIELDS, HEADER, run_codec
-
-
-COUNT = struct.Struct('<I')
-
-
-def scan_counts(metadata, path):
-    if isinstance(metadata, dict):
-        frames = metadata.get('frames')
-        if not isinstance(frames, list) or not all(isinstance(frame, dict) for frame in frames):
-            raise ValueError(f'{path}: expected a frames array')
-        metadata = [frame.get('count') for frame in frames]
-    if not isinstance(metadata, list) or not metadata:
-        raise ValueError(f'{path}: expected scan counts')
-    if any(type(count) is not int or count < 0 for count in metadata):
-        raise ValueError(f'{path}: scan counts must be nonnegative integers')
-    return metadata
+from revisit_input import COUNT, scan_counts, validate_capture_size
 
 
 def pack_scans(data, counts, stride):
-    if any(count * stride > 64 * 1024**2 for count in counts):
-        raise ValueError('a source scan exceeds 64 MiB')
-    if not data or sum(counts) * stride != len(data):
-        raise ValueError('scan counts do not match the nonempty input capture')
+    validate_capture_size(len(data), counts, stride)
     offset = 0
     with memoryview(data) as rows:
         framed = bytearray(len(data) + COUNT.size * len(counts))
@@ -114,7 +94,7 @@ def main():
                              not (sys.platform.startswith('linux') or sys.platform == 'darwin')):
         parser.error('measure-rss requires Linux or macOS with wait4')
     try:
-        counts = scan_counts(json.loads(args.scan_metadata.read_text()), args.scan_metadata)
+        counts = scan_counts(args.scan_metadata)
         framed = pack_scans(args.capture.read_bytes(), counts, args.stride)
         reference = (load_points(args.fused_reference, args.reference_stride)
                      if args.fused_reference else None)

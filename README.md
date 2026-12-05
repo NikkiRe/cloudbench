@@ -129,7 +129,8 @@ python3 tools/map_soak.py build/cloudstream capture.bin --seconds 90 --batch 204
 
 ```bash
 # STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] [--align]
-build/cloudrevisit 19 3 5 4 25 --align < registered_scans.bin | \
+python3 tools/revisit_input.py observations.bin observations.json --stride 19 | \
+  build/cloudrevisit 19 3 5 4 25 --align | \
   build/cloudstream decode map > revisited_map.bin
 
 python3 tools/revisit_replay.py build/cloudrevisit build/cloudstream \
