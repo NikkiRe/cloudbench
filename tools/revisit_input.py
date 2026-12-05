@@ -36,12 +36,14 @@ def write_scans(capture, counts, stride, output):
         validate_capture_size(source.seek(0, 2), counts, stride)
         source.seek(0)
         for count in counts:
-            size = count * stride
-            data = source.read(size)
-            if len(data) != size:
-                raise ValueError('capture ended inside a scan')
             output.write(COUNT.pack(count))
-            output.write(data)
+            remaining = count * stride
+            while remaining:
+                data = source.read(min(remaining, 1024**2))
+                if not data:
+                    raise ValueError('capture ended inside a scan')
+                output.write(data)
+                remaining -= len(data)
         if source.read(1):
             raise ValueError('extra records after the last scan')
 

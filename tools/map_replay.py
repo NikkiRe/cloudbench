@@ -82,6 +82,20 @@ def wait_with_peak_rss(process, timeout=None):
         time.sleep(min(0.01, remaining))
 
 
+def run_file_codec(command, source, target, measure_rss):
+    start = time.perf_counter()
+    with subprocess.Popen(command, stdin=source, stdout=target) as process:
+        if measure_rss:
+            peak_kib = wait_with_peak_rss(process)
+        else:
+            process.wait()
+            peak_kib = None
+    seconds = time.perf_counter() - start
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return seconds, None if peak_kib is None else peak_kib / 1024
+
+
 def run_codec(command, data, measure_rss):
     if not measure_rss:
         start = time.perf_counter()
@@ -93,14 +107,9 @@ def run_codec(command, data, measure_rss):
     with TemporaryFile() as source, TemporaryFile() as target:
         source.write(data)
         source.seek(0)
-        start = time.perf_counter()
-        with subprocess.Popen(command, stdin=source, stdout=target) as process:
-            peak_kib = wait_with_peak_rss(process)
-        seconds = time.perf_counter() - start
-        if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, command)
+        seconds, peak_mib = run_file_codec(command, source, target, measure_rss)
         target.seek(0)
-        return target.read(), seconds, None if peak_kib is None else peak_kib / 1024
+        return target.read(), seconds, peak_mib
 
 
 def replay(executable, mode, data, stride, batch, repeats, grid_mm=None,

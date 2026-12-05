@@ -173,12 +173,31 @@ with tempfile.TemporaryDirectory() as work:
     metadata = directory / 'metadata'
     metadata.write_text(json.dumps({'frames': [{'count': n} for n in (1, 0, 2)]}))
     command = [sys.executable, replay, revisit, stream, directory / 'capture',
-               metadata, '--stride', '13', '--radius-mm', '0', '3', '--repeats', '1',
+               metadata, '--stride', '13', '--repeats', '1',
                '--fused-reference', directory / 'reference', '--tolerance-m', '0.003']
-    raw = subprocess.check_output(command, text=True)
+    raw = subprocess.check_output([*command, '--radius-mm', '0', '3'], text=True)
     exact, fuzzy = list(csv.DictReader(raw.splitlines()))
     assert (exact['scans'], exact['map_points'], exact['extra']) == ('3', '3', '1')
     assert (fuzzy['map_points'], fuzzy['missing'], fuzzy['extra']) == ('2', '0', '0')
+    gated = subprocess.run(
+        [*command, '--radius-mm', '0', '3', '--max-collision-fraction', '0.1',
+         '--input-rate', '100', '--max-network-mbps', '0.000001'],
+        capture_output=True, text=True)
+    assert gated.returncode == 1
+    assert 'radius 0 mm: collision fraction 0.5' in gated.stderr
+    assert 'radius 3 mm: modeled bitrate' in gated.stderr
+    assert len(list(csv.DictReader(gated.stdout.splitlines()))) == 2
+    passed = subprocess.check_output(
+        [*command, '--radius-mm', '3', '--max-collision-fraction', '0',
+         '--cloudquality', quality, '--input-rate', '100', '--max-network-mbps', '1'],
+        text=True)
+    accepted = next(csv.DictReader(passed.splitlines()))
+    assert accepted['collision_fraction'] == '0.0' and float(accepted['modeled_network_mbps']) < 1
+    if sys.platform.startswith('linux') or sys.platform == 'darwin':
+        memory_gate = subprocess.run(
+            [*command, '--radius-mm', '3', '--max-rss-mib', '0.01'],
+            capture_output=True, text=True)
+        assert memory_gate.returncode == 1 and 'encoder RSS' in memory_gate.stderr
     converter = Path(replay).with_name('revisit_input.py')
     frame_command = [sys.executable, converter, directory / 'capture', metadata, '--stride', '13']
     assert subprocess.check_output(frame_command) == framed([points(0.0), [], points(0.002, 1.0)])
