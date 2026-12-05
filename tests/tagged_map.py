@@ -3,6 +3,7 @@
 import csv
 import io
 import math
+import os
 import random
 import struct
 import subprocess
@@ -228,6 +229,14 @@ def check_fused_replay():
             assert row['grid_mm'] == '13' and int(row['source_shifted']) > 0
             assert float(row['source_max_shift_m']) <= math.sqrt(3) * .013 / 2
             assert row['fused_missing'] == row['fused_extra'] == '1'
+        if hasattr(os, 'wait4') and (sys.platform == 'darwin' or sys.platform.startswith('linux')):
+            measured = subprocess.check_output(command + ['--measure-rss'], text=True)
+            rows = list(csv.DictReader(io.StringIO(measured)))
+            assert len(rows) == 6
+            for row in rows:
+                assert float(row['encode_peak_rss_mib']) > 0
+                assert float(row['decode_peak_rss_mib']) > 0
+                assert row['fused_missing'] == row['fused_extra'] == '1'
 
 
 if __name__ == '__main__':

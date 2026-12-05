@@ -3,12 +3,14 @@
 import argparse
 import csv
 import math
+import os
 import statistics
 import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from map_quality import LIVOX_TAG, XYZ_TAG, compare, load_points
 
@@ -60,21 +62,50 @@ def simulate(counts, frames, rates, channel):
     return 8 * sum(frames) / arrival / 1e6, peak_wait * 1000, max(departure - arrival, 0) * 1000
 
 
-def replay(executable, mode, data, stride, batch, repeats, grid_mm=None):
+def run_codec(command, data, measure_rss):
+    if not measure_rss:
+        start = time.perf_counter()
+        output = subprocess.check_output(command, input=data)
+        return output, time.perf_counter() - start, None
+
+    # wait4 reports the peak for this specific child even after earlier runs.
+    # File-backed stdin/stdout let the child complete without draining pipes.
+    with TemporaryFile() as source, TemporaryFile() as target:
+        source.write(data)
+        source.seek(0)
+        start = time.perf_counter()
+        with subprocess.Popen(command, stdin=source, stdout=target) as process:
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        seconds = time.perf_counter() - start
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        target.seek(0)
+        # macOS returns bytes and Linux returns KiB.
+        units_per_mib = 2**20 if sys.platform == 'darwin' else 2**10
+        return target.read(), seconds, usage.ru_maxrss / units_per_mib
+
+
+def replay(executable, mode, data, stride, batch, repeats, grid_mm=None,
+           measure_rss=False):
     encodings = []
     decodings = []
+    encode_rss = []
+    decode_rss = []
     encode = [executable, 'encode', mode, str(stride), str(batch)]
     if mode == 'map-grid':
         encode.append(str(grid_mm))
     for _ in range(repeats):
-        start = time.perf_counter()
-        wire = subprocess.check_output(encode, input=data)
-        encoded = time.perf_counter()
-        restored = subprocess.check_output([executable, 'decode', 'map'], input=wire)
-        decoded = time.perf_counter()
-        encodings.append(encoded - start)
-        decodings.append(decoded - encoded)
-    return wire, restored, statistics.median(encodings), statistics.median(decodings)
+        wire, encode_time, sender = run_codec(encode, data, measure_rss)
+        restored, decode_time, receiver = run_codec(
+            [executable, 'decode', 'map'], wire, measure_rss)
+        encodings.append(encode_time)
+        decodings.append(decode_time)
+        if measure_rss:
+            encode_rss.append(sender)
+            decode_rss.append(receiver)
+    rss = [max(encode_rss), max(decode_rss)] if measure_rss else []
+    return wire, restored, statistics.median(encodings), statistics.median(decodings), rss
 
 
 def main():
@@ -86,6 +117,8 @@ def main():
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--channel-bps', type=int, default=2_000_000)
     parser.add_argument('--grid-mm', type=int, help='also evaluate map-grid at this step')
+    parser.add_argument('--measure-rss', action='store_true',
+                        help='measure peak encoder and decoder RSS (Linux and macOS)')
     parser.add_argument('--fused-reference', type=Path,
                         help='independent reference map for a single registered input')
     parser.add_argument('--reference-stride', type=int, choices=(13, 19), default=13)
@@ -97,6 +130,9 @@ def main():
         parser.error('batch, repeats, and channel-bps must be positive')
     if args.grid_mm is not None and not 1 <= args.grid_mm <= 2**28:
         parser.error('grid-mm must be between 1 and 2^28')
+    if args.measure_rss and (not hasattr(os, 'wait4') or
+                             not (sys.platform.startswith('linux') or sys.platform == 'darwin')):
+        parser.error('measure-rss requires Linux or macOS with wait4')
     if not math.isfinite(args.tolerance_m) or args.tolerance_m < 0:
         parser.error('tolerance-m must be finite and nonnegative')
     limit = args.max_collision_fraction
@@ -122,6 +158,8 @@ def main():
               'app_bytes', 'network_bytes', 'network_bits_per_observation',
               'network_mbps', 'encode_cli_mpps', 'decode_cli_mpps',
               'network_peak_wait_ms', 'network_final_lag_ms']
+    if args.measure_rss:
+        header += ['encode_peak_rss_mib', 'decode_peak_rss_mib']
     grid_bound = None
     modes = ['map', 'map-morton']
     if args.grid_mm is not None:
@@ -141,9 +179,9 @@ def main():
         expected, updates = reference_map(data, args.stride, args.batch)
         exact_quality = None
         for mode in modes:
-            wire, restored, encode_time, decode_time = replay(
+            wire, restored, encode_time, decode_time, rss = replay(
                 args.cloudstream.resolve(), mode, data, args.stride, args.batch,
-                args.repeats, args.grid_mm)
+                args.repeats, args.grid_mm, args.measure_rss)
             actual = set(XYZ_TAG.iter_unpack(restored))
             if len(restored) != len(expected) * XYZ_TAG.size or len(actual) != len(expected):
                 raise ValueError(f'{source}: {mode} changed the tagged map count or multiplicity')
@@ -181,7 +219,7 @@ def main():
                 writer.writerow([source.name, mode, args.batch, profile, observed,
                                  len(expected), len(wire), network, 8 * network / observed,
                                  rate, observed / encode_time / 1e6, len(expected) / decode_time / 1e6,
-                                 peak, end, *columns])
+                                 peak, end, *rss, *columns])
     if failed:
         parser.exit(1, '\n'.join(failed) + '\n')
 
