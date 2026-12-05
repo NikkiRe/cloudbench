@@ -151,6 +151,13 @@ build/cloudquality tagged reference_map.bin revisited_map.bin 0.008
 
 Для длинного TCP-прогона добавьте `--cloudquality build/cloudquality` к `map_soak.py`. Стенд проверит всю итоговую карту за один вызов и отдельно сверит число дубликатов, пропусков и лишних записей.
 
+```bash
+python3 tools/map_soak.py build/cloudstream capture.bin --seconds 90 --batch 2048 \
+  --mode revisit --cloudrevisit build/cloudrevisit --grid-mm 5 --radius-mm 3 \
+  --new-points 128 --scans-per-frame 24 --flush-ms 25 --align \
+  --cloudquality build/cloudquality
+```
+
 ## Воспроизведение измерений
 
 ```bash
