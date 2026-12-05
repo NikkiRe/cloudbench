@@ -109,7 +109,8 @@ def synthetic_tracks(count, separation_mm):
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
            grid_mm, *, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
            flush_ms=0, align_range_mm=None, shift_mm=1, peak_novel=None,
-           cycle_seconds=15, peak_seconds=2, bcc=False, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD):
+           cycle_seconds=15, peak_seconds=2, bcc=False, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD,
+           summary_only=False):
     bcc = bcc or mode == 'map-bcc'
     peak_novel = novel if peak_novel is None else peak_novel
     maximum_novel = max(novel, peak_novel)
@@ -310,13 +311,13 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                     encode.append(f'--align-range-mm={align_range_mm}')
                 if bcc:
                     encode.append('--bcc')
-            with incoming, subprocess.Popen([stream, 'decode', 'map'], stdin=incoming,
-                                             stdout=subprocess.PIPE) as decoder, subprocess.Popen(
-                         encode, stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE) as encoder, ThreadPoolExecutor(2) as pool:
+            with incoming, subprocess.Popen(encode, stdin=subprocess.PIPE,
+                                             stdout=subprocess.PIPE) as encoder, subprocess.Popen(
+                         [stream, 'decode', 'map'], stdin=incoming,
+                         stdout=subprocess.PIPE) as decoder, ThreadPoolExecutor(2) as pool:
                 source = pool.submit(produce, encoder)
                 receiver = pool.submit(verify, decoder)
-                next_report = start + 60
+                next_report = math.inf if summary_only else start + 60
                 pacer = TcpPacer(mss=mss, packet_overhead=packet_overhead)
                 try:
                     while (update := read_map_frame(encoder.stdout)) is not None:
@@ -354,6 +355,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                                 for rate, lags in sorted(lags_by_rate.items())}
     stats['drain_ms'] = 1000 * max(0, stats['last_delivery_s'] - stats['last_ready_s'])
     stats['network_bits_per_observation'] = 8 * stats['network_bytes'] / stats['observed']
+    stats['offered_network_mbps'] = 8 * stats['network_bytes'] / stats['last_ready_s'] / 1e6
     print(json.dumps({'elapsed_s': time.monotonic() - start, 'mode': mode,
                       'new_points_per_batch': novel, 'peak_new_points_per_batch': peak_novel,
                       'fixed_input_rate': fixed_rate,
@@ -399,6 +401,7 @@ def main():
                         help='duration of the peak rate at the end of each cycle')
     parser.add_argument('--rate', type=int, choices=(60_000, 1_000_000),
                         help='fixed rate instead of periodic bursts')
+    parser.add_argument('--summary-only', action='store_true', help='emit only the final JSON report')
     add_network_options(parser)
     args = parser.parse_args()
     validate_network_options(parser, args)
@@ -449,7 +452,7 @@ def main():
            flush_ms=args.flush_ms, align_range_mm=args.align_range_mm,
            shift_mm=1 if args.shift_mm is None else args.shift_mm, peak_novel=args.peak_new_points,
            cycle_seconds=args.cycle_seconds, peak_seconds=args.peak_seconds, bcc=args.bcc,
-           mss=args.mss, packet_overhead=args.packet_overhead_bytes)
+           mss=args.mss, packet_overhead=args.packet_overhead_bytes, summary_only=args.summary_only)
 
 
 if __name__ == '__main__':

@@ -8,26 +8,44 @@ import queue
 import socket
 import subprocess
 import time
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
+from itertools import accumulate
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
 from map_replay import add_network_options, validate_network_options, wait_with_peak_rss
 from map_soak import TcpPacer, read_map_frame
-from revisit_input import COUNT, scan_counts, validate_capture_size
+from revisit_input import COUNT, counts_from_metadata, validate_capture_size
 
 
-def feed_capture(args, counts, output, start, stop):
-    observations = 0
+def capture_timing(args, counts, metadata):
+    ends = list(accumulate(counts))
+    if args.rate is not None:
+        return [end / args.rate for end in ends], lambda first: first / args.rate
+
+    if not isinstance(metadata, dict):
+        raise ValueError('recorded timing requires a frames array with nanosecond timestamps')
+    timestamps = [frame.get(args.timestamp_field) for frame in metadata['frames']]
+    if (any(type(stamp) is not int or not 0 <= stamp < 2**64 for stamp in timestamps) or
+            any(left > right for left, right in zip(timestamps, timestamps[1:])) or
+            timestamps[0] == timestamps[-1]):
+        raise ValueError(f'{args.timestamp_field} must contain ordered nanosecond timestamps '
+                         'with a positive duration')
+    offset = timestamps[0]
+    ready = [(stamp - offset) / 1e9 for stamp in timestamps]
+    return ready, lambda first: ready[bisect_right(ends, first)]
+
+
+def feed_capture(args, counts, ready, output, start, stop):
     max_lateness = 0.0
     with args.capture.open('rb') as raw, output:
-        for count in counts:
+        for count, ready_at in zip(counts, ready, strict=True):
             data = raw.read(args.stride * count)
             if len(data) != args.stride * count:
                 raise ValueError('capture ended inside a scan')
-            observations += count
-            due = start + observations / args.rate
+            due = start + ready_at
             if stop.wait(max(0.0, due - time.monotonic())):
                 return max_lateness
             output.write(COUNT.pack(count))
@@ -39,7 +57,7 @@ def feed_capture(args, counts, output, start, stop):
     return max_lateness
 
 
-def receive_map(source, output, expected, start, rate):
+def receive_map(source, output, expected, start, first_at):
     samples = []
     last_delivery = start
     received = 0
@@ -54,7 +72,7 @@ def receive_map(source, output, expected, start, rate):
                 remaining -= len(data)
                 target.write(data)
             last_delivery = time.monotonic()
-            samples.append(last_delivery - start - first / rate)
+            samples.append(last_delivery - start - first_at(first))
             received += count
         if source.read(1):
             raise ValueError('decoder returned extra map records')
@@ -71,7 +89,7 @@ def read_frame_event(stream, previous_end, observations):
     return first, end
 
 
-def replay(args, counts, restored):
+def replay(args, counts, ready, first_at, restored):
     encode = [args.cloudrevisit, str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), str(args.flush_ms), '--frame-events']
     if args.align:
@@ -82,7 +100,8 @@ def replay(args, counts, restored):
         encode.append('--bcc')
     decode = [args.cloudstream, 'decode', 'map']
     total = sum(counts)
-    source_duration = total / args.rate
+    source_duration = ready[-1]
+    basis = 'first_point' if args.rate is not None else 'first_scan'
     expected = queue.SimpleQueue()
     stop = Event()
     app_bytes = network_bytes = frames = last_end = sent_points = 0
@@ -92,14 +111,15 @@ def replay(args, counts, restored):
         with socket.create_connection(listener.getsockname(), timeout=15) as outbound:
             outbound.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             inbound, _ = listener.accept()
-            with inbound, subprocess.Popen(decode, stdin=inbound, stdout=subprocess.PIPE) as receiver, \
-                    subprocess.Popen(encode, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE) as sender, ThreadPoolExecutor(2) as pool:
+            with inbound, subprocess.Popen(encode, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE) as sender, \
+                    subprocess.Popen(decode, stdin=inbound, stdout=subprocess.PIPE) as receiver, \
+                    ThreadPoolExecutor(2) as pool:
                 start = time.monotonic()
                 pacer = TcpPacer(args.channel_mbps * 1e6, args.mss, args.packet_overhead_bytes)
-                feeding = pool.submit(feed_capture, args, counts, sender.stdin, start, stop)
+                feeding = pool.submit(feed_capture, args, counts, ready, sender.stdin, start, stop)
                 receiving = pool.submit(receive_map, receiver.stdout, restored, expected, start,
-                                        args.rate)
+                                        first_at)
                 try:
                     while (update := read_map_frame(sender.stdout)) is not None:
                         frame, count = update
@@ -135,12 +155,13 @@ def replay(args, counts, restored):
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms,
-        'input_rate': args.rate, 'channel_mbps': args.channel_mbps, 'frames': frames,
+        'input_rate': args.rate, 'timestamp_field': args.timestamp_field,
+        'input_duration_s': source_duration, 'channel_mbps': args.channel_mbps, 'frames': frames,
         'mss': args.mss, 'packet_overhead_bytes': args.packet_overhead_bytes,
         'app_bytes': app_bytes, 'network_bytes': network_bytes,
         'offered_network_mbps': 8 * network_bytes / source_duration / 1e6,
-        'p95_from_first_point_ms': 1000 * sorted(lags)[math.ceil(0.95 * len(lags)) - 1],
-        'max_from_first_point_ms': 1000 * max(lags),
+        f'p95_from_{basis}_ms': 1000 * sorted(lags)[math.ceil(0.95 * len(lags)) - 1],
+        f'max_from_{basis}_ms': 1000 * max(lags),
         'drain_ms': 1000 * max(0, elapsed - source_duration),
         'max_input_lateness_ms': 1000 * lateness,
         'peak_sender_rss_kib': sender_rss, 'peak_receiver_rss_kib': receiver_rss,
@@ -170,7 +191,10 @@ def main():
     parser.add_argument('cloudstream', type=Path)
     parser.add_argument('capture', type=Path)
     parser.add_argument('scan_metadata', type=Path)
-    parser.add_argument('--rate', type=int, required=True, help='input observations per second')
+    timing = parser.add_mutually_exclusive_group(required=True)
+    timing.add_argument('--rate', type=int, help='input observations per second')
+    timing.add_argument('--timestamp-field', choices=('timebase', 'log_ns'),
+                        help='pace scans by a recorded nanosecond timestamp field')
     parser.add_argument('--channel-mbps', type=float, default=2.0)
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
     parser.add_argument('--radius-mm', type=int, default=3)
@@ -187,13 +211,14 @@ def main():
     parser.add_argument('--max-collision-fraction', type=float)
     parser.add_argument('--max-p95-ms', type=float)
     parser.add_argument('--max-drain-ms', type=float)
+    parser.add_argument('--max-rss-mib', type=float, help='maximum peak RSS for either live codec')
     parser.add_argument('--require-channel-fit', action='store_true',
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
     validate_network_options(parser, args)
     channel_bps = args.channel_mbps * 1e6
-    if args.rate <= 0 or not math.isfinite(channel_bps) or channel_bps <= 0:
+    if (args.rate is not None and args.rate <= 0) or not math.isfinite(channel_bps) or channel_bps <= 0:
         parser.error('rate and channel-mbps must be finite and positive')
     if not 0 <= args.radius_mm < 2**32 or not 0 <= args.grid_mm <= 2**28:
         parser.error('invalid revisit radius or grid step')
@@ -212,22 +237,35 @@ def main():
     if not args.fused_reference and (args.max_collision_fraction is not None or args.tolerance_m or
                                      args.cloudquality or args.reference_stride != 13):
         parser.error('reference options require --fused-reference')
-    limits = {'p95_from_first_point_ms': args.max_p95_ms, 'drain_ms': args.max_drain_ms,
+    basis = 'first_point' if args.rate is not None else 'first_scan'
+    limits = {f'p95_from_{basis}_ms': args.max_p95_ms, 'drain_ms': args.max_drain_ms,
               'offered_network_mbps': args.channel_mbps if args.require_channel_fit else None}
     if any(limit is not None and (not math.isfinite(limit) or limit < 0) for limit in limits.values()):
         parser.error('time limits must be finite and nonnegative')
+    if args.max_rss_mib is not None and (not math.isfinite(args.max_rss_mib) or args.max_rss_mib <= 0):
+        parser.error('RSS limit must be finite and positive')
     args.cloudrevisit, args.cloudstream = args.cloudrevisit.resolve(), args.cloudstream.resolve()
 
     try:
-        counts = scan_counts(args.scan_metadata)
+        metadata = json.loads(args.scan_metadata.read_text())
+        counts = counts_from_metadata(metadata, args.scan_metadata)
         validate_capture_size(args.capture.stat().st_size, counts, args.stride)
+        ready, first_at = capture_timing(args, counts, metadata)
         if args.fused_reference:
             size = args.fused_reference.stat().st_size
             if not size or size % args.reference_stride:
                 raise ValueError('fused-reference must contain complete tagged records')
         with TemporaryDirectory(prefix='cloudbench-tcp-') as work:
             restored = Path(work) / 'map.xyz13'
-            result = replay(args, counts, restored)
+            result = replay(args, counts, ready, first_at, restored)
+            if args.max_rss_mib is not None:
+                for role in ('sender', 'receiver'):
+                    peak = result[f'peak_{role}_rss_kib']
+                    if peak is None:
+                        raise ValueError('RSS limits require OS process RSS accounting')
+                    field = f'peak_{role}_rss_mib'
+                    result[field] = peak / 1024
+                    limits[field] = args.max_rss_mib
             if args.fused_reference:
                 result['quality'] = score(args, restored, result['map_points'])
                 limits['collision_fraction'] = args.max_collision_fraction

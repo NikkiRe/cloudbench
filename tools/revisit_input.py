@@ -11,7 +11,10 @@ COUNT = struct.Struct('<I')
 
 
 def scan_counts(path):
-    metadata = json.loads(path.read_text())
+    return counts_from_metadata(json.loads(path.read_text()), path)
+
+
+def counts_from_metadata(metadata, path):
     if isinstance(metadata, dict):
         frames = metadata.get('frames')
         if not isinstance(frames, list) or not all(isinstance(frame, dict) for frame in frames):

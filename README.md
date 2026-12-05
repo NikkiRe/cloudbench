@@ -190,10 +190,13 @@ python3 tools/revisit_tcp.py build/cloudrevisit build/cloudstream \
   observations.bin observations.json --rate 1000000 --stride 19 \
   --radius-mm 3 --grid-mm 9 --scans-per-frame 8 --flush-ms 22 --align \
   --fused-reference reference_map.bin --tolerance-m 0.008 \
-  --require-channel-fit --max-p95-ms 100 --max-drain-ms 100 --max-collision-fraction 0.20
+  --require-channel-fit --max-p95-ms 100 --max-drain-ms 100 \
+  --max-rss-mib 8192 --max-collision-fraction 0.20
 ```
 
 Флаг `cloudrevisit --frame-events` выводит в `stderr` строки `frame FIRST END`. Индексы наблюдений нулевые. `FIRST` указывает на начало первого скана с обновлениями в текущем кадре, `END` — на конец последнего обработанного скана. Эти границы позволяют измерять задержку при пустых обновлениях и таймере сброса. Кадры передаются через `stdout`.
+
+Для захватов с временными отметками вместо `--rate` задайте `--timestamp-field log_ns` или `--timestamp-field timebase`. Стенд использует интервалы между отметками из массива `frames` и выдаёт `p95_from_first_scan_ms` от записанного времени первого скана кадра. `--max-p95-ms` применяется к выбранному режиму измерения.
 
 Для отдельной проверки больших карт `cloudquality tagged` строит деревья поиска по тегам и считает максимальное число взаимно однозначных пар в заданном допуске. Допуск передаётся в метрах. Размер записи эталона по умолчанию 13 байт, для эталона Livox добавьте `19` последним аргументом.
 
@@ -203,7 +206,7 @@ build/cloudquality tagged reference_map.bin revisited_map.bin 0.008
 
 Для длинного TCP-прогона добавьте `--cloudquality build/cloudquality` к `map_soak.py`. Стенд проверит всю итоговую карту за один вызов, сверит число дубликатов, пропусков и лишних записей и выведет максимальное смещение и RMSE в миллиметрах.
 
-Без `--rate` стенд переключается между 60 тыс. и 1 млн наблюдений/с. `--new-points` задаёт число новых точек в обычной порции, `--peak-new-points` — в пиковой. По умолчанию пик занимает последние 2 секунды 15-секундного цикла. Длительности задаются через `--cycle-seconds` и `--peak-seconds`. Итоговое поле `latency_by_rate` показывает P95 от первой точки каждого скана отдельно по входному темпу.
+Без `--rate` стенд переключается между 60 тыс. и 1 млн наблюдений/с. `--new-points` задаёт число новых точек в обычной порции, `--peak-new-points` — в пиковой. По умолчанию пик занимает последние 2 секунды 15-секундного цикла. Длительности задаются через `--cycle-seconds` и `--peak-seconds`. Итоговое поле `latency_by_rate` показывает P95 от первой точки каждого скана отдельно по входному темпу. `--summary-only` оставляет в выводе один итоговый JSON.
 
 ```bash
 python3 tools/map_soak.py build/cloudstream capture.bin --seconds 90 --batch 2048 \
