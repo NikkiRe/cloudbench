@@ -170,9 +170,10 @@ void RevisitEncoder::queue_scan(Block scan) {
     struct Observation {
         Position xyz;
         std::optional<Cell> cell;
+        // The bucket remains valid until the scan starts publishing new points.
+        const Bucket *home;
         uint32_t offset;
         Id candidate = no_entry;
-        uint8_t primary_count = 0;
         uint8_t cell_count = 0;
         bool index_update = false;
         bool exact = false;
@@ -204,10 +205,9 @@ void RevisitEncoder::queue_scan(Block scan) {
             key[axis] = xyz[axis] == 0 ? 0 : bits;
         }
         const auto cell = cell_for(xyz, tag);
-        Observation point{xyz, cell, static_cast<uint32_t>(offset)};
         const auto *bucket = cell ? find_cell(*cell) : nullptr;
+        Observation point{xyz, cell, bucket, static_cast<uint32_t>(offset)};
         if (bucket) {
-            point.primary_count = static_cast<uint8_t>(bucket->count());
             for (auto id = bucket->head; id != no_entry; id = installed[id].next) {
                 if (installed[id].xyz == xyz) {
                     point.candidate = id;
@@ -263,10 +263,13 @@ void RevisitEncoder::queue_scan(Block scan) {
             upper[axis] = static_cast<int32_t>(std::floor((center + half_width) / cell_width));
         }
         bool complete = true;
+        const auto &home = point.cell->xyz;
         for (auto x = lower[0]; x <= upper[0]; ++x) {
             for (auto y = lower[1]; y <= upper[1]; ++y) {
+                const bool home_row = x == home[0] && y == home[1];
                 for (auto z = lower[2]; z <= upper[2]; ++z) {
-                    const auto *bucket = find_cell(Cell{{x, y, z}, point.cell->tag});
+                    const auto *bucket = home_row && z == home[2] ? point.home :
+                                         find_cell(Cell{{x, y, z}, point.cell->tag});
                     if (!bucket)
                         continue;
                     complete &= bucket->count() != bucket_limit;
@@ -514,7 +517,8 @@ void RevisitEncoder::queue_scan(Block scan) {
             continue;
         // Buckets stay fixed until new points have been selected. Their counts
         // from the exact pass are still valid for sizing the pending updates.
-        if (point.primary_count == bucket_limit)
+        const auto primary_count = point.home ? point.home->count() : 0;
+        if (primary_count == bucket_limit)
             continue;
         const auto hash = cell_hash(*point.cell);
         auto index = static_cast<size_t>(hash) & scan_mask;
@@ -522,8 +526,8 @@ void RevisitEncoder::queue_scan(Block scan) {
             index = (index + 1) & scan_mask;
         if (scan_slots[index] == no_entry) {
             scan_slots[index] = static_cast<Id>(i);
-            point.cell_count = point.primary_count;
-            if (!point.primary_count)
+            point.cell_count = static_cast<uint8_t>(primary_count);
+            if (!primary_count)
                 ++additional[shard_for(hash)];
         }
         auto &cell_count = points[scan_slots[index]].cell_count;
