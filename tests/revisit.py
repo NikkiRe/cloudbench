@@ -1,0 +1,163 @@
+import csv
+import json
+import math
+import os
+import random
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+revisit, stream, replay = sys.argv[1:]
+point = struct.Struct('<fffB')
+livox = struct.Struct('<fff5xBx')
+count = struct.Struct('<I')
+
+
+def points(*xs, tag=1):
+    return [(x, 0, 0, tag) for x in xs]
+
+
+def framed(scans, record=point):
+    return b''.join(count.pack(len(scan)) + b''.join(record.pack(*p) for p in scan)
+                    for scan in scans)
+
+
+def decode(wire):
+    raw = subprocess.check_output([stream, 'decode', 'map'], input=wire)
+    rows = list(point.iter_unpack(raw))
+    assert len(set(rows)) == len(rows), rows
+    return set(rows)
+
+
+def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False):
+    command = [revisit, str(record.size), str(radius), str(grid), str(group)]
+    if align:
+        command.append('--align')
+    wire = subprocess.check_output(command, input=framed(scans, record))
+    expected = {point.unpack(point.pack(*p)) for p in expected}
+    assert decode(wire) == expected
+
+
+def exhaustive(scans, radius):
+    installed = set()
+    for scan in scans:
+        observations = {point.unpack(point.pack(*p)) for p in scan}
+        candidates = {
+            p: {q for q in installed if p[3] == q[3] and math.dist(p[:3], q[:3]) <= radius}
+            for p in observations - installed
+        }
+        for p, choices in candidates.items():
+            if len(choices) != 1:
+                installed.add(p)
+                continue
+            q = next(iter(choices))
+            if q in observations or sum(q in others for others in candidates.values()) > 1:
+                installed.add(p)
+    return installed
+
+
+# A nearby repeat is omitted. A different tag and a point outside the sphere
+# are retained even when they share spatial buckets with older observations.
+run([points(-0.001), [], points(0.001) + points(0.001, tag=2) +
+     [(0.001, 0.002, 0.002, 1)]],
+    points(-0.001) + points(0.001, tag=2) + [(0.001, 0.002, 0.002, 1)])
+run([points(0.0), points(0.002), points(0.004)], points(0.0, 0.004), record=livox)
+run([points(0.0), points(0.002)], points(0.0), grid=5)
+
+# An exact co-observation reserves the earlier point. Two observations
+# competing for that same point or one with two candidates remain distinct.
+run([points(0.0), points(0.0, 0.002)], points(0.0, 0.002))
+run([points(0.0), points(-0.002, 0.002)], points(-0.002, 0.0, 0.002))
+run([points(0.0, 0.004), points(0.002, -0.001)],
+    points(-0.001, 0.0, 0.002, 0.004))
+run([points(-0.0, 0.0), points(0.0, 0.002)], points(0.0, 0.002))
+run([points(1e20), points(1e20)], points(1e20))
+run([points(0.0), points(0.002)], points(0.0, 0.002), radius=0)
+
+# These points have the same compact signature, shard and first probe slot.
+# A fingerprint collision must never identify the distant cell as this cell.
+schema = [(79354, 36955, 18642), (99916, -83494, -4846)]
+collision = [(*((value + 0.5) * 0.002 for value in xyz), 1) for xyz in schema]
+x, y, z, tag = collision[0]
+run([collision, [(x + 0.0004, y, z, tag)]], collision, radius=1)
+
+# Once a cell is crowded the search conservatively keeps nearby observations.
+# Exact duplicates that were outside the spatial index still deduplicate.
+crowded = points(*(i * 0.00001 for i in range(48))) + [(0.005, 0.005, 0.005, 1)]
+near_corner = [(0.0052, 0.005, 0.005, 1)]
+run([crowded, [crowded[-1]], near_corner, [crowded[-1]]], crowded + near_corner,
+    group=2)
+
+rng = random.Random(681)
+scans = []
+for _ in range(10):
+    scans.append([(*(rng.randint(-8, 8) / 1000 for _ in range(3)), rng.randrange(3))
+                  for _ in range(45)])
+for radius in (1, 3, 5):
+    run(scans, exhaustive(scans, radius / 1000), radius=radius)
+    run(scans, exhaustive(scans, radius / 1000), radius=radius, group=4)
+
+# A coherent translation resolves a nearby ambiguous pair without changing the
+# reference coordinates. Opposing translations leave the ambiguity intact.
+anchors = points(*(i * 0.05 for i in range(1, 81)))
+pair = points(-0.2, -0.196)
+prior = anchors + pair
+ambiguous = points(-0.1981)
+aligned = [(x + 0.0019, y, z, tag) for x, y, z, tag in anchors] + ambiguous
+run([prior, aligned], prior + ambiguous)
+run([prior, aligned], prior, align=True)
+opposed = [(x + (-1)**i * 0.0019, y, z, tag)
+           for i, (x, y, z, tag) in enumerate(anchors)] + ambiguous
+run([prior, opposed], prior + ambiguous, align=True, group=2)
+unseen = points(-0.3)
+novel = points(-0.2978)
+run([anchors + unseen, anchors + novel], anchors + unseen)
+run([anchors + unseen, anchors + novel], anchors + unseen + novel, align=True)
+
+if os.name == 'posix':
+    # A slow partial scan must not hold an earlier complete scan in memory
+    # beyond the flush deadline. After the rest arrives both frames decode.
+    next_scan = framed([points(1.0)])
+    with subprocess.Popen([revisit, '13', '3', '0', '8', '25'],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            child.stdin.write(framed([points(0.0)]) + next_scan[:6])
+            child.stdin.flush()
+            assert select.select([child.stdout], [], [], 5)[0]
+            prefix = child.stdout.read(24)
+            body = child.stdout.read(int.from_bytes(prefix[20:24], 'little'))
+            assert decode(prefix + body) == set(points(0.0))
+            child.stdin.write(next_scan[6:])
+            child.stdin.close()
+            assert decode(child.stdout.read()) == set(points(1.0))
+            assert not child.wait(timeout=5)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+for malformed in (b'\x01', count.pack(1), count.pack(2**32 - 1),
+                  framed([points(float('inf'))])):
+    result = subprocess.run([revisit, '13', '3', '0'], input=malformed,
+                            capture_output=True)
+    assert result.returncode and not result.stdout
+
+with tempfile.TemporaryDirectory() as work:
+    directory = Path(work)
+    (directory / 'capture').write_bytes(b''.join(
+        point.pack(*p) for p in points(0.0, 0.002, 1.0)))
+    (directory / 'reference').write_bytes(b''.join(point.pack(*p) for p in points(0.0, 1.0)))
+    metadata = directory / 'metadata'
+    metadata.write_text(json.dumps({'frames': [{'count': n} for n in (1, 0, 2)]}))
+    command = [sys.executable, replay, revisit, stream, directory / 'capture',
+               metadata, '--stride', '13', '--radius-mm', '0', '3', '--repeats', '1',
+               '--fused-reference', directory / 'reference', '--tolerance-m', '0.003']
+    raw = subprocess.check_output(command, text=True)
+    exact, fuzzy = list(csv.DictReader(raw.splitlines()))
+    assert (exact['scans'], exact['map_points'], exact['extra']) == ('3', '3', '1')
+    assert (fuzzy['map_points'], fuzzy['missing'], fuzzy['extra']) == ('2', '0', '0')
+    metadata.write_text('[2]')
+    assert subprocess.run(command, capture_output=True).returncode
