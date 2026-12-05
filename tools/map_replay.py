@@ -10,12 +10,14 @@ import sys
 import time
 from pathlib import Path
 
-from map_quality import LIVOX_TAG, XYZ_TAG
+from map_quality import LIVOX_TAG, XYZ_TAG, compare, load_points
 
 
 HEADER = struct.Struct('<4sBBBBIIII')
 PROFILES = {'60k': (60_000,), '1M': (1_000_000,),
             'burst': (60_000, 60_000, 1_000_000, 1_000_000)}
+FUSED_FIELDS = ('reference', 'received', 'matched', 'missing', 'extra',
+                'shifted', 'matched_rmse_m', 'max_shift_m')
 
 
 def reference_map(data, stride, batch):
@@ -81,25 +83,66 @@ def main():
     parser.add_argument('--batch', type=int, default=8192)
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--channel-bps', type=int, default=2_000_000)
+    parser.add_argument('--fused-reference', type=Path,
+                        help='independent reference map for a single registered input')
+    parser.add_argument('--reference-stride', type=int, choices=(13, 19), default=13)
+    parser.add_argument('--tolerance-m', type=float, default=0.0)
+    parser.add_argument('--max-collision-fraction', type=float,
+                        help='fail above (missing + extra) / reference; requires a reference')
     args = parser.parse_args()
     if min(args.batch, args.repeats, args.channel_bps) <= 0:
         parser.error('batch, repeats, and channel-bps must be positive')
+    if not math.isfinite(args.tolerance_m) or args.tolerance_m < 0:
+        parser.error('tolerance-m must be finite and nonnegative')
+    limit = args.max_collision_fraction
+    if limit is not None and not 0 <= limit <= 1:
+        parser.error('max-collision-fraction must be between 0 and 1')
+    fused = None
+    if args.fused_reference:
+        if len(args.inputs) != 1:
+            parser.error('fused-reference requires exactly one input capture')
+        try:
+            fused = load_points(args.fused_reference, args.reference_stride)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if not fused:
+            parser.error('fused-reference must contain at least one point')
+        if args.tolerance_m:
+            fused.sort()
+    elif args.tolerance_m or args.reference_stride != 13 or limit is not None:
+        parser.error('reference options require --fused-reference')
+
     writer = csv.writer(sys.stdout)
-    writer.writerow(['capture', 'mode', 'batch', 'profile', 'observed', 'map_points',
-                     'app_bytes', 'network_bytes', 'network_bits_per_observation',
-                     'network_mbps', 'encode_cli_mpps', 'decode_cli_mpps',
-                     'network_peak_wait_ms', 'network_final_lag_ms'])
+    header = ['capture', 'mode', 'batch', 'profile', 'observed', 'map_points',
+              'app_bytes', 'network_bytes', 'network_bits_per_observation',
+              'network_mbps', 'encode_cli_mpps', 'decode_cli_mpps',
+              'network_peak_wait_ms', 'network_final_lag_ms']
+    if fused is not None:
+        header += ['fused_tolerance_m', *(f'fused_{field}' for field in FUSED_FIELDS),
+                   'fused_collision_fraction']
+    writer.writerow(header)
+    collision_fraction = None
     for source in args.inputs:
         data = source.read_bytes()
         if not data or len(data) % args.stride:
             parser.error(f'{source}: expected complete packed records')
         observed = len(data) // args.stride
         expected, updates = reference_map(data, args.stride, args.batch)
+        quality_columns = []
         for mode in ('map', 'map-morton'):
             wire, restored, encode_time, decode_time = replay(
                 args.cloudstream.resolve(), mode, data, args.stride, args.batch, args.repeats)
-            if len(restored) != len(expected) * XYZ_TAG.size or set(XYZ_TAG.iter_unpack(restored)) != expected:
+            actual = set(XYZ_TAG.iter_unpack(restored))
+            if len(restored) != len(expected) * XYZ_TAG.size or actual != expected:
                 raise ValueError(f'{source}: {mode} did not reproduce the exact tagged map')
+            # Both modes reproduce the same tagged map. Score its decoded points
+            # once and use a stable order when several tolerant matches are possible.
+            if fused is not None and not quality_columns:
+                decoded = sorted(actual) if args.tolerance_m else actual
+                quality = compare(fused, decoded, args.tolerance_m)
+                collision_fraction = (quality['missing'] + quality['extra']) / len(fused)
+                quality_columns = [args.tolerance_m, *(quality[field] for field in FUSED_FIELDS),
+                                   collision_fraction]
             sizes = wire_sizes(wire, updates)
             network = sum(sizes)
             for profile, rates in PROFILES.items():
@@ -107,7 +150,9 @@ def main():
                 writer.writerow([source.name, mode, args.batch, profile, observed,
                                  len(expected), len(wire), network, 8 * network / observed,
                                  rate, observed / encode_time / 1e6, len(expected) / decode_time / 1e6,
-                                 peak, end])
+                                 peak, end, *quality_columns])
+    if limit is not None and collision_fraction > limit:
+        parser.exit(1, f'fused collision fraction {collision_fraction:.6g} exceeds {limit:.6g}\n')
 
 
 if __name__ == '__main__':

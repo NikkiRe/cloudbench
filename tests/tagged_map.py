@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 
-STREAM, QUALITY = sys.argv[1:]
+STREAM, QUALITY, REPLAY = sys.argv[1:]
 XYZ_TAG = struct.Struct('<fffB')
 LIVOX = struct.Struct('<fffIBBB')
 
@@ -121,7 +121,38 @@ def check_morton():
     assert subprocess.check_output([STREAM, 'decode', 'map'], input=packed) == signed_zero
 
 
+def check_fused_replay():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        capture, fused = root / 'registered.bin', root / 'fused.bin'
+        capture.write_bytes(tagged([(0, 0, 0, 7), (1.02, 0, 0, 7),
+                                   (8, 0, 0, 8), (0, 0, 0, 7)]))
+        fused.write_bytes(b''.join(LIVOX.pack(x, 0, 0, 0, 0, tag, 0)
+                                    for x, tag in [(0, 7), (1, 7), (3, 7)]))
+        command = [sys.executable, '-B', REPLAY, STREAM, capture, '--stride', '13',
+                   '--batch', '1', '--repeats', '1']
+        plain = subprocess.check_output(command, text=True)
+        assert 'fused_reference' not in next(csv.DictReader(io.StringIO(plain)))
+        command += ['--fused-reference', fused, '--reference-stride', '19',
+                    '--tolerance-m', '0.03']
+        result = subprocess.run(command + ['--max-collision-fraction', '0.6'],
+                                text=True, capture_output=True)
+        assert result.returncode == 1 and 'exceeds' in result.stderr
+        rows = list(csv.DictReader(io.StringIO(result.stdout)))
+        assert len(rows) == 6
+        assert {row['mode'] for row in rows} == {'map', 'map-morton'}
+        for row in rows:
+            assert row['map_points'] == row['fused_reference'] == row['fused_received'] == '3'
+            assert row['fused_matched'] == '2'
+            assert row['fused_missing'] == row['fused_extra'] == row['fused_shifted'] == '1'
+            assert math.isclose(float(row['fused_collision_fraction']), 2/3)
+            assert math.isclose(float(row['fused_max_shift_m']), 0.02, abs_tol=1e-6)
+        subprocess.run(command + ['--max-collision-fraction', '0.7'], check=True,
+                       stdout=subprocess.DEVNULL)
+
+
 if __name__ == '__main__':
     check_stream()
     check_tolerance()
     check_morton()
+    check_fused_replay()
