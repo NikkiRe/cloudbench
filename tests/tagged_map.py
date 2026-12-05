@@ -155,6 +155,22 @@ def check_grid():
         assert subprocess.run(decode, input=invalid, capture_output=True).returncode
 
 
+def check_grid_representative_growth():
+    centers = [(x / 200, y / 200, 1, (x + y) % 4)
+               for x in range(-32, 32) for y in range(-32, 32)]
+    originals = [(x + 0.0008, y - 0.0012, z, tag) for x, y, z, tag in centers]
+    rng = random.Random(43)
+    distinct = centers.copy()
+    rng.shuffle(distinct)
+    # First populate the table, then resolve centers in a different order.
+    source = tagged(originals + distinct + centers + originals)
+    frames = subprocess.check_output(
+        [STREAM, 'encode', 'map-grid', '13', '97', '5'], input=source)
+    restored = subprocess.check_output([STREAM, 'decode', 'map'], input=frames)
+    assert len(restored) == 2 * len(centers) * XYZ_TAG.size
+    assert set(XYZ_TAG.iter_unpack(restored)) == set(XYZ_TAG.iter_unpack(tagged(centers + originals)))
+
+
 def check_fused_replay():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -198,4 +214,5 @@ if __name__ == '__main__':
     check_tolerance()
     check_morton()
     check_grid()
+    check_grid_representative_growth()
     check_fused_replay()

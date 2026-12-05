@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace cloudbench {
@@ -85,16 +84,27 @@ class MapUpdateEncoder {
         std::vector<Record> records;
         std::size_t count = 0;
     };
+    struct RepresentativeShard {
+        std::vector<std::uint32_t> hashes;
+        std::vector<Record> originals;
+        std::size_t count = 0;
+    };
     static constexpr unsigned shard_bits = 6;
     static std::size_t shard_index(std::size_t hash) noexcept;
     static std::size_t slot(std::span<const Record>, const Record &,
                             std::size_t hash) noexcept;
     static void reserve_points(Shard &, std::size_t count);
+    static std::uint32_t representative_hash(std::size_t hash) noexcept;
+    static std::size_t representative_shard(std::uint32_t hash) noexcept;
+    std::size_t representative_slot(const RepresentativeShard &, const Record &,
+                                    std::uint32_t hash) const noexcept;
+    static void reserve_representatives(RepresentativeShard &, std::size_t count);
+    void erase_representative(const Record &) noexcept;
     MapPacking packing;
     std::uint32_t grid_mm;
     std::array<Shard, 1 << shard_bits> seen;
-    // Original records represented by a rounded center that had no input yet.
-    std::unordered_map<Record, Record, Hash> representatives;
+    // The full center can be reconstructed from its original tagged point.
+    std::array<RepresentativeShard, 1 << shard_bits> representatives;
 };
 Decoded decode_map_update(View frame);
 
