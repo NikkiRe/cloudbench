@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <limits>
 #include <span>
 #include <string>
@@ -145,6 +146,11 @@ struct TaggedMapMetrics {
 // Maximum-cardinality one-to-one matching of same-tag positions. Blocks use
 // the packed 13-byte XYZ+tag or 19-byte Livox layout. Tolerance is in meters.
 TaggedMapMetrics compare_tagged_map(Block reference, Block received, double tolerance);
+// Read the packed records in chunks to keep only the in-memory matching data.
+TaggedMapMetrics compare_tagged_map_files(const std::filesystem::path &reference,
+                                         const std::filesystem::path &received, double tolerance,
+                                         std::uint32_t reference_stride = 13,
+                                         std::uint32_t received_stride = 13);
 struct Metrics {
     std::uint64_t points{}, retained{}, frames{}, frame_bytes{},
         network_bytes{};

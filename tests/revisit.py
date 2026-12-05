@@ -271,3 +271,15 @@ with tempfile.TemporaryDirectory() as work:
             assert int(candidate[field]) == len(data) - len(set(data))
     assert subprocess.run([quality, 'tagged', reference, received, 'nan'],
                           capture_output=True).returncode
+
+    # Both files cross a 64 KiB read boundary, at different records.
+    large = [(i * .02, -.5, .25, i % 8) for i in range(5100)]
+    reference.write_bytes(b''.join(livox.pack(*p) for p in large))
+    received.write_bytes(b''.join(point.pack(*p) for p in reversed(large)))
+    exact = [quality, 'tagged', reference, received, '0', '19']
+    result = next(csv.DictReader(subprocess.check_output(exact, text=True).splitlines()))
+    assert result['matched'] == '5100' and result['missing'] == result['extra'] == '0'
+    with received.open('ab') as target:
+        target.write(b'\x00')
+    invalid = subprocess.run(exact, capture_output=True)
+    assert invalid.returncode and b'invalid tagged map record layout' in invalid.stderr

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -20,13 +21,14 @@ struct TaggedPoint {
     auto operator<=>(const TaggedPoint &) const = default;
 };
 
-std::vector<TaggedPoint> points(Block block) {
-    if ((block.stride != 13 && block.stride != 19) || block.records.size() % block.stride ||
-        block.records.size() / block.stride > unmatched)
+size_t point_count(uintmax_t size, uint32_t stride) {
+    if ((stride != 13 && stride != 19) || size % stride || size / stride > unmatched)
         throw std::invalid_argument("invalid tagged map record layout");
+    return static_cast<size_t>(size / stride);
+}
+
+void append_points(Block block, std::vector<TaggedPoint> &result) {
     const auto tag_offset = block.stride == 19 ? 17u : 12u;
-    std::vector<TaggedPoint> result;
-    result.reserve(block.records.size() / block.stride);
     for (size_t offset = 0; offset < block.records.size(); offset += block.stride) {
         TaggedPoint point{{}, block.records[offset + tag_offset]};
         for (size_t axis = 0; axis < 3; ++axis) {
@@ -38,6 +40,36 @@ std::vector<TaggedPoint> points(Block block) {
                 throw std::invalid_argument("nonfinite XYZ in tagged map");
         }
         result.push_back(point);
+    }
+}
+
+std::vector<TaggedPoint> points(Block block) {
+    std::vector<TaggedPoint> result;
+    result.reserve(point_count(block.records.size(), block.stride));
+    append_points(block, result);
+    return result;
+}
+
+std::vector<TaggedPoint> points_from_file(const std::filesystem::path &path, uint32_t stride) {
+    point_count(0, stride);
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("cannot open tagged map: " + path.string());
+    std::vector<TaggedPoint> result;
+    std::error_code size_error;
+    const auto size = std::filesystem::file_size(path, size_error);
+    if (!size_error)
+        result.reserve(point_count(size, stride));
+    std::array<uint8_t, 64 * 1024> buffer;
+    const auto chunk = static_cast<std::streamsize>(buffer.size() / stride * stride);
+    while (input) {
+        input.read(reinterpret_cast<char *>(buffer.data()), chunk);
+        if (input.bad() || (input.fail() && !input.eof()))
+            throw std::runtime_error("cannot read tagged map: " + path.string());
+        const auto read = static_cast<size_t>(input.gcount());
+        if (point_count(read, stride) > unmatched - result.size())
+            throw std::invalid_argument("too many points in tagged map");
+        append_points({View(buffer).first(read), stride}, result);
     }
     return result;
 }
@@ -52,12 +84,13 @@ double distance_squared(const TaggedPoint &a, const TaggedPoint &b) {
 }
 
 class TaggedIndex {
+    static constexpr size_t leaf_size = 16;
     const std::vector<TaggedPoint> &positions;
     std::vector<Id> order;
     std::array<size_t, 257> bounds{};
 
     void build(size_t left, size_t right, unsigned axis) {
-        if (right - left <= 1)
+        if (right - left <= leaf_size)
             return;
         const auto middle = left + (right - left) / 2;
         std::nth_element(order.begin() + left, order.begin() + middle, order.begin() + right,
@@ -69,8 +102,15 @@ class TaggedIndex {
 
     void search(size_t left, size_t right, unsigned axis, const TaggedPoint &query,
                 double limit, std::vector<Candidate> &found) const {
-        if (left == right)
+        if (right - left <= leaf_size) {
+            for (size_t offset = left; offset < right; ++offset) {
+                const auto id = order[offset];
+                const auto distance = distance_squared(query, positions[id]);
+                if (distance <= limit)
+                    found.emplace_back(distance, id);
+            }
             return;
+        }
         const auto middle = left + (right - left) / 2;
         const auto id = order[middle];
         const auto &point = positions[id];
@@ -204,13 +244,14 @@ void spatial_matches(const std::vector<TaggedPoint> &reference,
         result.matched_rmse_m = std::sqrt(sum / result.matched);
     result.max_shift_m = std::sqrt(result.max_shift_m);
 }
-} // namespace
 
-TaggedMapMetrics compare_tagged_map(Block reference, Block received, double tolerance) {
+void check_tolerance(double tolerance) {
     if (!std::isfinite(tolerance) || tolerance < 0)
         throw std::invalid_argument("tolerance must be finite and nonnegative");
-    auto expected = points(reference);
-    auto actual = points(received);
+}
+
+TaggedMapMetrics compare_points(std::vector<TaggedPoint> expected, std::vector<TaggedPoint> actual,
+                                double tolerance) {
     // Stable geometry order keeps assignment metrics independent of the wire
     // order and makes duplicate counting a linear pass.
     std::sort(expected.begin(), expected.end());
@@ -226,5 +267,20 @@ TaggedMapMetrics compare_tagged_map(Block reference, Block received, double tole
     result.missing = result.reference - result.matched;
     result.extra = result.received - result.matched;
     return result;
+}
+} // namespace
+
+TaggedMapMetrics compare_tagged_map(Block reference, Block received, double tolerance) {
+    check_tolerance(tolerance);
+    auto expected = points(reference);
+    return compare_points(std::move(expected), points(received), tolerance);
+}
+
+TaggedMapMetrics compare_tagged_map_files(const std::filesystem::path &reference,
+                                         const std::filesystem::path &received, double tolerance,
+                                         uint32_t reference_stride, uint32_t received_stride) {
+    check_tolerance(tolerance);
+    auto expected = points_from_file(reference, reference_stride);
+    return compare_points(std::move(expected), points_from_file(received, received_stride), tolerance);
 }
 } // namespace cloudbench

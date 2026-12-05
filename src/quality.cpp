@@ -36,8 +36,7 @@ int main(int argc, char **argv) try {
         const auto tolerance = std::strtod(argv[4], &end);
         if (end == argv[4] || *end != '\0')
             throw std::invalid_argument("invalid tagged map tolerance");
-        const auto ref = read_bytes(argv[2]), received = read_bytes(argv[3]);
-        const auto metrics = compare_tagged_map({ref, stride}, {received, 13}, tolerance);
+        const auto metrics = compare_tagged_map_files(argv[2], argv[3], tolerance, stride);
         std::cout << "reference,received,matched,missing,extra,shifted,"
                      "matched_rmse_m,max_shift_m,reference_duplicates,received_duplicates\n"
                   << metrics.reference << ',' << metrics.received << ',' << metrics.matched << ','
