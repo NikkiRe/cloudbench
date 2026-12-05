@@ -245,6 +245,12 @@ with tempfile.TemporaryDirectory() as work:
     rejected = subprocess.run([*timeline, '--channel-mbps', '0.00001'],
                               capture_output=True, text=True)
     assert rejected.returncode == 1 and 'modeled bitrate' in rejected.stderr
+    overloaded = subprocess.run(
+        [*command, '--radius-mm', '3', '--input-rate', '1000000000', '--channel-mbps', '1e9',
+         '--require-codec-fit', '--recommend'], capture_output=True, text=True)
+    assert overloaded.returncode == 1 and 'encoder elapsed' in overloaded.stderr
+    row = next(csv.DictReader(overloaded.stdout.splitlines()))
+    assert row['within_limits'] == '0' and float(row['encode_elapsed_over_input']) > 1
     if sys.platform.startswith('linux') or sys.platform == 'darwin':
         memory_gate = subprocess.run(
             [*command, '--radius-mm', '3', '--max-rss-mib', '0.01'],

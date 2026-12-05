@@ -136,7 +136,8 @@ def measure(args, counts, work, scorer, reference, timing):
         header += ['tolerance_m', *FUSED_FIELDS, 'collision_fraction']
     if timing:
         header += ['input_rate', 'modeled_network_mbps', 'input_duration_s', 'timestamp_field',
-                   'channel_mbps', 'modeled_p95_ms', 'modeled_drain_ms']
+                   'channel_mbps', 'modeled_p95_ms', 'modeled_drain_ms',
+                   'encode_elapsed_over_input', 'decode_elapsed_over_input']
     header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw']
     writer.writerow(header)
     observed = sum(counts)
@@ -181,6 +182,11 @@ def measure(args, counts, work, scorer, reference, timing):
             input_seconds = timing[1][-1]
             input_rate = args.input_rate or observed / input_seconds
             rate = 8 * network / input_seconds / 1e6
+            if args.require_codec_fit:
+                for role, seconds in (('encoder', encoded), ('decoder', decoded)):
+                    if seconds > input_seconds:
+                        failed.append(f'radius {radius} mm: {role} elapsed {seconds:.6g} s exceeds '
+                                      f'the {input_seconds:.6g} s capture duration {setting}')
             limit = args.max_network_mbps
             if args.recommend:
                 limit = min(limit, args.channel_mbps) if limit is not None else args.channel_mbps
@@ -191,7 +197,8 @@ def measure(args, counts, work, scorer, reference, timing):
                 if maximum is not None and value > maximum:
                     failed.append(f'radius {radius} mm: {label} {value:.6g} {unit} exceeds '
                                   f'{maximum:g} {unit} {setting}')
-            row += [input_rate, rate, input_seconds, args.timestamp_field, args.channel_mbps, p95, drain]
+            row += [input_rate, rate, input_seconds, args.timestamp_field, args.channel_mbps, p95, drain,
+                    encoded / input_seconds, decoded / input_seconds]
         passed = len(failed) == previous_failures
         if args.recommend and passed:
             rank = (p95, collisions if collisions is not None else 0, rate)
@@ -201,6 +208,8 @@ def measure(args, counts, work, scorer, reference, timing):
                     'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
+                    'encode_elapsed_over_input': encoded / input_seconds,
+                    'decode_elapsed_over_input': decoded / input_seconds,
                     'collision_fraction': collisions,
                 }
         row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
@@ -247,6 +256,8 @@ def main():
                         help='fail above this modeled average bitrate')
     parser.add_argument('--max-p95-ms', type=float, help='fail above this modeled P95 delivery time')
     parser.add_argument('--max-drain-ms', type=float, help='fail above this modeled end-of-input drain time')
+    parser.add_argument('--require-codec-fit', action='store_true',
+                        help='require each measured codec to finish within the capture duration')
     parser.add_argument('--recommend', action='store_true',
                         help='recommend the lowest P95 setting that fits the channel and all thresholds')
     parser.add_argument('--max-rss-mib', type=float,
@@ -285,9 +296,9 @@ def main():
     if any(limit is not None and (not math.isfinite(limit) or limit < 0)
            for limit in (args.max_p95_ms, args.max_drain_ms)):
         parser.error('time limits must be finite and nonnegative')
-    if not use_timing and (args.recommend or any(limit is not None for limit in (
+    if not use_timing and (args.require_codec_fit or args.recommend or any(limit is not None for limit in (
             args.max_network_mbps, args.max_p95_ms, args.max_drain_ms))):
-        parser.error('network options and recommendations require --input-rate or --timestamp-field')
+        parser.error('time-based limits and recommendations require --input-rate or --timestamp-field')
     if args.max_rss_mib is not None:
         if not math.isfinite(args.max_rss_mib) or args.max_rss_mib <= 0:
             parser.error('max-rss-mib must be finite and positive')
