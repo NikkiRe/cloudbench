@@ -1,6 +1,7 @@
 """Paced tagged-map TCP replay with a bounded line-rate emulator."""
 
 import argparse
+import csv
 import json
 import math
 import queue
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import product
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from map_quality import LIVOX_TAG, XYZ_TAG, compare
 from map_replay import HEADER
@@ -56,7 +57,7 @@ def load_tracks(source, stride, count, separation_mm=0):
 
 
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
-           grid_mm, revisit=None, radius_mm=None, group=1, align=False):
+           grid_mm, revisit=None, radius_mm=None, group=1, align=False, scorer=None):
     chunk = math.ceil(8192 / novel) * novel
     positions, millimeters = load_tracks(observations, stride, batch + chunk,
                                          2 * radius_mm + 2 if radius_mm else 0)
@@ -141,8 +142,13 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
 
     def verify(decoder):
         with ExitStack() as files:
-            reference = files.enter_context(TemporaryFile()) if grid_mm else None
-            restored = files.enter_context(TemporaryFile()) if grid_mm else None
+            if scorer:
+                verify_dir = Path(files.enter_context(TemporaryDirectory()))
+                reference = files.enter_context((verify_dir / 'reference').open('w+b'))
+                restored = files.enter_context((verify_dir / 'restored').open('w+b'))
+            else:
+                reference = files.enter_context(TemporaryFile()) if grid_mm else None
+                restored = files.enter_context(TemporaryFile()) if grid_mm else None
             batch_sizes = []
             while True:
                 item = expected.get(timeout=12)
@@ -157,7 +163,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 if grid_mm:
                     reference.write(rows)
                     restored.write(actual)
-                    batch_sizes.append(len(rows))
+                    if not scorer:
+                        batch_sizes.append(len(rows))
                 elif set(XYZ_TAG.iter_unpack(actual)) != set(XYZ_TAG.iter_unpack(rows)):
                     raise ValueError(f'wrong tagged map output after {stats["received_frames"]} frames')
                 now = time.monotonic()
@@ -169,9 +176,22 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
 
             if grid_mm:
                 begin = time.monotonic()
+                bound = math.nextafter(math.sqrt(3) * grid_mm / 2000, math.inf)
+                if scorer:
+                    reference.flush()
+                    restored.flush()
+                    csv_text = subprocess.check_output(
+                        [scorer, 'tagged', reference.name, restored.name, repr(bound)], text=True)
+                    result = next(csv.DictReader(csv_text.splitlines()))
+                    counts = ('reference', 'received')
+                    errors = ('missing', 'extra', 'reference_duplicates', 'received_duplicates')
+                    if (any(int(result[field]) != stats['map_points'] for field in counts) or
+                            any(int(result[field]) for field in errors)):
+                        raise ValueError(f'whole-map verification failed: {result}')
+                    stats['offline_verification_s'] = time.monotonic() - begin
+                    return
                 reference.seek(0)
                 restored.seek(0)
-                bound = math.nextafter(math.sqrt(3) * grid_mm / 2000, math.inf)
                 seen = set()
                 for index, size in enumerate(batch_sizes):
                     source = list(XYZ_TAG.iter_unpack(reference.read(size)))
@@ -279,6 +299,8 @@ def main():
     parser.add_argument('--radius-mm', type=int, help='match radius for jittered scans')
     parser.add_argument('--scans-per-frame', type=int, default=1)
     parser.add_argument('--align', action='store_true', help='also estimate coherent scan shifts')
+    parser.add_argument('--cloudquality', type=Path,
+                        help='verify the complete decoded map with the native tagged scorer')
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
     parser.add_argument('--batch', type=int, default=8192)
     parser.add_argument('--new-points', type=int, help='new points per batch after the first')
@@ -306,10 +328,13 @@ def main():
             parser.error('a group must contain at least one scan and fit into 64 MiB')
     elif args.cloudrevisit or args.radius_mm is not None or args.scans_per_frame != 1 or args.align:
         parser.error('revisit options require revisit mode')
+    if args.cloudquality and args.grid_mm is None:
+        parser.error('cloudquality requires a rounded map')
     runner(args.seconds, args.mode, args.cloudstream.resolve(), args.observations,
            args.stride, args.batch, novel, args.rate, args.grid_mm,
            args.cloudrevisit.resolve() if args.cloudrevisit else None, args.radius_mm,
-           args.scans_per_frame, args.align)
+           args.scans_per_frame, args.align,
+           args.cloudquality.resolve() if args.cloudquality else None)
 
 
 if __name__ == '__main__':

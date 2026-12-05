@@ -123,6 +123,14 @@ struct GeometryMetrics {
     double forward_mse{}, reverse_mse{}, hausdorff{};
 };
 GeometryMetrics compare_geometry(Block original, Block restored);
+struct TaggedMapMetrics {
+    std::size_t reference{}, received{}, matched{}, missing{}, extra{}, shifted{};
+    double matched_rmse_m{}, max_shift_m{};
+    std::size_t reference_duplicates{}, received_duplicates{};
+};
+// Maximum-cardinality one-to-one matching of same-tag positions. Blocks use
+// the packed 13-byte XYZ+tag or 19-byte Livox layout. Tolerance is in meters.
+TaggedMapMetrics compare_tagged_map(Block reference, Block received, double tolerance);
 struct Metrics {
     std::uint64_t points{}, retained{}, frames{}, frame_bytes{},
         network_bytes{};

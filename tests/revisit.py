@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 
-revisit, stream, replay = sys.argv[1:]
+revisit, stream, replay, quality = sys.argv[1:]
 point = struct.Struct('<fffB')
 livox = struct.Struct('<fff5xBx')
 count = struct.Struct('<I')
@@ -161,3 +161,33 @@ with tempfile.TemporaryDirectory() as work:
     assert (fuzzy['map_points'], fuzzy['missing'], fuzzy['extra']) == ('2', '0', '0')
     metadata.write_text('[2]')
     assert subprocess.run(command, capture_output=True).returncode
+
+    reference = directory / 'reference'
+    received = directory / 'received'
+    python_quality = Path(replay).with_name('map_quality.py')
+
+    # The first reference can match both targets. The later one can match
+    # only the first target, so the evaluator must reassign the first pair.
+    cases = [(points(0.0, -0.003), points(-0.001, 0.002) + points(0.0, tag=2), 0.003)]
+    cases += [(scans[i], scans[i + 1], 0.005) for i in range(len(scans) - 1)]
+    cases += [(points(0, 0, tag=3), points(0, 0, 0, tag=3), 0),
+              ([], points(0, 0), 0.01)]
+    for left, right, tolerance in cases:
+        left, right = sorted(left), sorted(right)
+        # Reverse only the native input once to exercise order independence.
+        reference.write_bytes(b''.join(livox.pack(*p) for p in reversed(left)))
+        received.write_bytes(b''.join(point.pack(*p) for p in reversed(right)))
+        native = subprocess.check_output(
+            [quality, 'tagged', reference, received, str(tolerance), '19'], text=True)
+        reference.write_bytes(b''.join(livox.pack(*p) for p in left))
+        received.write_bytes(b''.join(point.pack(*p) for p in right))
+        python = subprocess.check_output(
+            [sys.executable, python_quality, reference, received, '--reference-stride', '19',
+             '--tolerance-m', str(tolerance)], text=True)
+        candidate, expected = [next(csv.DictReader(result.splitlines())) for result in (native, python)]
+        for field in expected:
+            assert math.isclose(float(candidate[field]), float(expected[field]), abs_tol=1e-12)
+        for field, data in [('reference_duplicates', left), ('received_duplicates', right)]:
+            assert int(candidate[field]) == len(data) - len(set(data))
+    assert subprocess.run([quality, 'tagged', reference, received, 'nan'],
+                          capture_output=True).returncode
