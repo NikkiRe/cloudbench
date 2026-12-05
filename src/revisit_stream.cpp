@@ -29,6 +29,7 @@ uint32_t parse(std::string_view text) {
 int main(int argc, char **argv) try {
     bool align = false;
     bool frame_events = false;
+    bool scan_events = false;
     bool bcc = false;
     bool bcc_compact = false;
     uint32_t alignment_range = 0;
@@ -37,8 +38,9 @@ int main(int argc, char **argv) try {
         const std::string_view option(argv[argc - 1]);
         if (option == "--align" && !align) {
             align = true;
-        } else if (option == "--frame-events" && !frame_events) {
+        } else if ((option == "--frame-events" || option == "--frame-events=scan") && !frame_events) {
             frame_events = true;
+            scan_events = option == "--frame-events=scan";
         } else if (option == "--bcc" && !bcc) {
             bcc = true;
         } else if (option == "--bcc-compact" && !bcc_compact) {
@@ -55,7 +57,7 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--align] [--align-range-mm=MM] [--frame-events] [--bcc|--bcc-compact]");
+            "[--align] [--align-range-mm=MM] [--frame-events[=scan]] [--bcc|--bcc-compact]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
@@ -70,12 +72,16 @@ int main(int argc, char **argv) try {
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> deadline;
     uint32_t queued_scans = 0;
-    uint64_t observed = 0, first_observation = 0;
+    uint64_t observed = 0, first_observation = 0, completed_scans = 0;
     const auto flush = [&] {
         auto frame = encoder.flush();
         if (!frame.empty()) {
-            if (frame_events)
-                std::cerr << "frame " << first_observation << ' ' << observed << '\n';
+            if (frame_events) {
+                std::cerr << "frame " << first_observation << ' ' << observed;
+                if (scan_events)
+                    std::cerr << ' ' << completed_scans;
+                std::cerr << '\n';
+            }
             std::cout.write(reinterpret_cast<const char *>(frame.data()), frame.size()).flush();
             if (!std::cout)
                 throw std::runtime_error("output error");
@@ -156,6 +162,7 @@ int main(int argc, char **argv) try {
                 deadline = ready + std::chrono::milliseconds(flush_ms);
         }
         observed += count;
+        ++completed_scans;
         if (++queued_scans == scans_per_frame || (deadline && *deadline <= Clock::now()))
             flush();
     }

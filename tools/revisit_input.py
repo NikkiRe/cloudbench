@@ -4,6 +4,8 @@ import argparse
 import json
 import struct
 import sys
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path
 
 
@@ -32,6 +34,34 @@ def validate_capture_size(size, counts, stride):
         raise ValueError('a source scan exceeds 64 MiB')
     if not size or sum(counts) * stride != size:
         raise ValueError('scan counts do not match the nonempty input capture')
+
+
+def capture_timing(counts, rate, timestamp_field, metadata):
+    ends = list(accumulate(counts))
+    if rate is not None:
+        return ends, [end / rate for end in ends], lambda first: first / rate
+
+    if not isinstance(metadata, dict):
+        raise ValueError('recorded timing requires a frames array with nanosecond timestamps')
+    timestamps = [frame.get(timestamp_field) for frame in metadata['frames']]
+    if (any(type(stamp) is not int or not 0 <= stamp < 2**64 for stamp in timestamps) or
+            any(left > right for left, right in zip(timestamps, timestamps[1:])) or
+            timestamps[0] == timestamps[-1]):
+        raise ValueError(f'{timestamp_field} must contain ordered nanosecond timestamps '
+                         'with a positive duration')
+    offset = timestamps[0]
+    ready = [(stamp - offset) / 1e9 for stamp in timestamps]
+    return ends, ready, lambda first: ready[bisect_right(ends, first)]
+
+
+def read_frame_event(stream, previous_end, observations, with_scan=False):
+    event = stream.readline().split()
+    if len(event) != (4 if with_scan else 3) or event[0] != b'frame':
+        raise ValueError(f'expected encoder frame event, received {b" ".join(event)!r}')
+    first, end, *scan = map(int, event[1:])
+    if not previous_end <= first < end <= observations:
+        raise ValueError(f'invalid encoder observation range {first}..{end}')
+    return first, end, scan[0] if with_scan else None
 
 
 def write_scans(capture, counts, stride, output):

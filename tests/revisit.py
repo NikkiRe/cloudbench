@@ -179,7 +179,9 @@ with tempfile.TemporaryDirectory() as work:
         point.pack(*p) for p in points(0.0, 0.002, 1.0)))
     (directory / 'reference').write_bytes(b''.join(point.pack(*p) for p in points(0.0, 1.0)))
     metadata = directory / 'metadata'
-    metadata.write_text(json.dumps({'frames': [{'count': n} for n in (1, 0, 2)]}))
+    metadata.write_text(json.dumps({'frames': [
+        {'count': n, 'timebase': 1_000_000_000 + i * 50_000_000}
+        for i, n in enumerate((1, 0, 2))]}))
     command = [sys.executable, replay, revisit, stream, directory / 'capture',
                metadata, '--stride', '13', '--repeats', '1',
                '--fused-reference', directory / 'reference', '--tolerance-m', '0.003']
@@ -208,6 +210,21 @@ with tempfile.TemporaryDirectory() as work:
         text=True)
     accepted = next(csv.DictReader(passed.splitlines()))
     assert accepted['collision_fraction'] == '0.0' and float(accepted['modeled_network_mbps']) < 1
+    timeline = [*command, '--radius-mm', '0', '3', '--scans-per-frame', '1', '2',
+                '--timestamp-field', 'timebase', '--max-p95-ms', '20',
+                '--max-collision-fraction', '0.1', '--recommend']
+    pick = subprocess.run(timeline, capture_output=True, text=True, check=True)
+    rows = {(row['radius_mm'], row['scans_per_frame']): row
+            for row in csv.DictReader(pick.stdout.splitlines())}
+    assert rows['3', '1']['within_limits'] == '1'
+    assert rows['3', '2']['within_limits'] == '0'
+    assert 50 <= float(rows['3', '2']['modeled_p95_ms']) < 60
+    assert rows['3', '1']['input_duration_s'] == '0.1'
+    selected = json.loads(pick.stderr.split('recommended profile ', 1)[1])
+    assert (selected['radius_mm'], selected['scans_per_frame']) == (3, 1)
+    rejected = subprocess.run([*timeline, '--channel-mbps', '0.00001'],
+                              capture_output=True, text=True)
+    assert rejected.returncode == 1 and 'modeled bitrate' in rejected.stderr
     if sys.platform.startswith('linux') or sys.platform == 'darwin':
         memory_gate = subprocess.run(
             [*command, '--radius-mm', '3', '--max-rss-mib', '0.01'],

@@ -8,34 +8,15 @@ import queue
 import socket
 import subprocess
 import time
-from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
-from itertools import accumulate
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
 from map_replay import add_network_options, validate_network_options, wait_with_peak_rss
 from map_soak import TcpPacer, read_map_frame
-from revisit_input import COUNT, counts_from_metadata, validate_capture_size
-
-
-def capture_timing(args, counts, metadata):
-    ends = list(accumulate(counts))
-    if args.rate is not None:
-        return [end / args.rate for end in ends], lambda first: first / args.rate
-
-    if not isinstance(metadata, dict):
-        raise ValueError('recorded timing requires a frames array with nanosecond timestamps')
-    timestamps = [frame.get(args.timestamp_field) for frame in metadata['frames']]
-    if (any(type(stamp) is not int or not 0 <= stamp < 2**64 for stamp in timestamps) or
-            any(left > right for left, right in zip(timestamps, timestamps[1:])) or
-            timestamps[0] == timestamps[-1]):
-        raise ValueError(f'{args.timestamp_field} must contain ordered nanosecond timestamps '
-                         'with a positive duration')
-    offset = timestamps[0]
-    ready = [(stamp - offset) / 1e9 for stamp in timestamps]
-    return ready, lambda first: ready[bisect_right(ends, first)]
+from revisit_input import (COUNT, capture_timing, counts_from_metadata,
+                           read_frame_event, validate_capture_size)
 
 
 def feed_capture(args, counts, ready, output, start, stop):
@@ -79,16 +60,6 @@ def receive_map(source, output, expected, start, first_at):
     return received, samples, last_delivery
 
 
-def read_frame_event(stream, previous_end, observations):
-    event = stream.readline().split()
-    if len(event) != 3 or event[0] != b'frame':
-        raise ValueError(f'expected encoder frame event, received {b" ".join(event)!r}')
-    first, end = map(int, event[1:])
-    if not previous_end <= first < end <= observations:
-        raise ValueError(f'invalid encoder observation range {first}..{end}')
-    return first, end
-
-
 def replay(args, counts, ready, first_at, restored):
     encode = [args.cloudrevisit, str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), str(args.flush_ms), '--frame-events']
@@ -123,7 +94,7 @@ def replay(args, counts, ready, first_at, restored):
                 try:
                     while (update := read_map_frame(sender.stdout)) is not None:
                         frame, count = update
-                        first, last_end = read_frame_event(sender.stderr, last_end, total)
+                        first, last_end, _ = read_frame_event(sender.stderr, last_end, total)
                         expected.put((first, count))
                         network_bytes += pacer.send(outbound, frame, include_ack=True)
                         app_bytes += len(frame)
@@ -254,7 +225,7 @@ def main():
         metadata = json.loads(args.scan_metadata.read_text())
         counts = counts_from_metadata(metadata, args.scan_metadata)
         validate_capture_size(args.capture.stat().st_size, counts, args.stride)
-        ready, first_at = capture_timing(args, counts, metadata)
+        _, ready, first_at = capture_timing(counts, args.rate, args.timestamp_field, metadata)
         if args.fused_reference:
             size = args.fused_reference.stat().st_size
             if not size or size % args.reference_stride:

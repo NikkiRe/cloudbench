@@ -100,9 +100,9 @@ def wait_with_peak_rss(process, timeout=None):
         time.sleep(min(0.01, remaining))
 
 
-def run_file_codec(command, source, target, measure_rss):
+def run_file_codec(command, source, target, measure_rss, stderr=None):
     start = time.perf_counter()
-    with subprocess.Popen(command, stdin=source, stdout=target) as process:
+    with subprocess.Popen(command, stdin=source, stdout=target, stderr=stderr) as process:
         if measure_rss:
             peak_kib = wait_with_peak_rss(process)
         else:
