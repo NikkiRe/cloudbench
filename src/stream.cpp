@@ -1,12 +1,18 @@
 #include "cloudbench/cloudbench.hpp"
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 using namespace cloudbench;
 int main(int argc, char **argv) try {
     if (argc < 3)
         throw std::invalid_argument("cloudstream encode CODEC STRIDE [BATCH] | "
                                     "cloudstream decode CODEC");
+    const auto mode_name = std::string_view(argv[2]);
+    const bool morton = mode_name == "map-morton";
+    const bool map = mode_name == "map" || morton;
+    MapUpdateEncoder map_encoder(morton ? MapPacking::morton
+                                        : MapPacking::millimeter);
     RawCodec raw;
     ZstdCodec zstd;
     DeltaCodec delta;
@@ -17,7 +23,7 @@ int main(int argc, char **argv) try {
     for (auto c : available)
         if (c->name() == argv[2])
             codec = c;
-    if (!codec)
+    if (!(map || codec))
         throw std::invalid_argument("unknown codec");
     std::string mode = argv[1];
     bool encoding = mode == "encode";
@@ -31,6 +37,8 @@ int main(int argc, char **argv) try {
         if (width < 12 || width > 4096 || !batch ||
             batch > 64u * 1024 * 1024 / width)
             throw std::invalid_argument("invalid batch layout");
+        if (map && width != MapUpdateEncoder::record_size && width != 19)
+            throw std::invalid_argument("map input stride must be 13 or 19");
         stride = width;
         read_size = batch * stride;
     }
@@ -44,7 +52,8 @@ int main(int argc, char **argv) try {
             break;
         Bytes result;
         if (encoding) {
-            result = codec->encode({View(buf).first(got), stride});
+            const Block block{View(buf).first(got), stride};
+            result = map ? map_encoder.encode(block) : codec->encode(block);
         } else {
             if (got != 24)
                 throw std::runtime_error("short frame header");
@@ -53,8 +62,10 @@ int main(int argc, char **argv) try {
             if (tail &&
                 !std::cin.read(reinterpret_cast<char *>(buf.data() + 24), tail))
                 throw std::runtime_error("short frame payload");
-            result = codec->decode(buf).records;
+            result = (map ? decode_map_update(buf) : codec->decode(buf)).records;
         }
+        if (map && result.empty())
+            continue;
         std::cout
             .write(reinterpret_cast<const char *>(result.data()), result.size())
             .flush();

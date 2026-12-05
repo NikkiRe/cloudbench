@@ -58,4 +58,17 @@ int main() {
     rejects([&] { (void)zstd.decode(fr); });
     fr[12] = 0;
     rejects([&] { (void)delta.decode(fr); });
+
+    MapUpdateEncoder map(MapPacking::morton);
+    Bytes point(MapUpdateEncoder::record_size, 0);
+    const auto stride = MapUpdateEncoder::record_size;
+    require(decode_map_update(map.encode({point, stride})).records == point);
+    point[12] = 1;
+    Bytes invalid = point;
+    invalid.insert(invalid.end(), point.begin(), point.end());
+    invalid[stride + 2] = 0x80;
+    invalid[stride + 3] = 0x7f; // The second record contains +infinity.
+    rejects([&] { (void)map.encode({invalid, stride}); });
+    require(decode_map_update(map.encode({point, stride})).records == point);
+    require(map.encode({point, stride}).empty());
 }

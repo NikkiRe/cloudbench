@@ -1,0 +1,114 @@
+"""Replay packed observations through cloudstream and verify the resulting map."""
+
+import argparse
+import csv
+import math
+import statistics
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from map_quality import LIVOX_TAG, XYZ_TAG
+
+
+HEADER = struct.Struct('<4sBBBBIIII')
+PROFILES = {'60k': (60_000,), '1M': (1_000_000,),
+            'burst': (60_000, 60_000, 1_000_000, 1_000_000)}
+
+
+def reference_map(data, stride, batch):
+    record = {13: XYZ_TAG, 19: LIVOX_TAG}[stride]
+    seen = set()
+    counts = []
+    for offset in range(0, len(data), stride * batch):
+        observations = memoryview(data)[offset:offset + stride * batch]
+        old_count = len(seen)
+        seen.update(record.iter_unpack(observations))
+        counts.append((len(observations) // stride, len(seen) - old_count))
+    return seen, counts
+
+
+def wire_sizes(wire, counts, mss=1460, tcp_header=40):
+    offset = 0
+    frames = []
+    for _, new_points in counts:
+        if not new_points:
+            frames.append(0)
+            continue
+        magic, _, _, _, _, width, original, kept, payload = HEADER.unpack_from(wire, offset)
+        if magic != b'CLD\x01' or width != 13 or original != new_points or kept != original:
+            raise ValueError(f'frame at {offset} disagrees with the reference map')
+        size = HEADER.size + payload
+        frames.append(size + tcp_header * math.ceil(size / mss))
+        offset += size
+    if offset != len(wire):
+        raise ValueError(f'expected {offset} wire bytes, got {len(wire)}')
+    return frames
+
+
+def simulate(counts, frames, rates, channel):
+    arrival = departure = peak_wait = 0.0
+    for index, ((observed, _), size) in enumerate(zip(counts, frames, strict=True)):
+        arrival += observed / rates[index % len(rates)]
+        if size:
+            peak_wait = max(peak_wait, departure - arrival)
+            departure = max(departure, arrival) + 8 * size / channel
+    return 8 * sum(frames) / arrival / 1e6, peak_wait * 1000, max(departure - arrival, 0) * 1000
+
+
+def replay(executable, mode, data, stride, batch, repeats):
+    encodings = []
+    decodings = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        wire = subprocess.check_output(
+            [executable, 'encode', mode, str(stride), str(batch)], input=data)
+        encoded = time.perf_counter()
+        restored = subprocess.check_output([executable, 'decode', 'map'], input=wire)
+        decoded = time.perf_counter()
+        encodings.append(encoded - start)
+        decodings.append(decoded - encoded)
+    return wire, restored, statistics.median(encodings), statistics.median(decodings)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('cloudstream', type=Path)
+    parser.add_argument('inputs', type=Path, nargs='+')
+    parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
+    parser.add_argument('--batch', type=int, default=8192)
+    parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--channel-bps', type=int, default=2_000_000)
+    args = parser.parse_args()
+    if min(args.batch, args.repeats, args.channel_bps) <= 0:
+        parser.error('batch, repeats, and channel-bps must be positive')
+    writer = csv.writer(sys.stdout)
+    writer.writerow(['capture', 'mode', 'batch', 'profile', 'observed', 'map_points',
+                     'app_bytes', 'network_bytes', 'network_bits_per_observation',
+                     'network_mbps', 'encode_cli_mpps', 'decode_cli_mpps',
+                     'network_peak_wait_ms', 'network_final_lag_ms'])
+    for source in args.inputs:
+        data = source.read_bytes()
+        if not data or len(data) % args.stride:
+            parser.error(f'{source}: expected complete packed records')
+        observed = len(data) // args.stride
+        expected, updates = reference_map(data, args.stride, args.batch)
+        for mode in ('map', 'map-morton'):
+            wire, restored, encode_time, decode_time = replay(
+                args.cloudstream.resolve(), mode, data, args.stride, args.batch, args.repeats)
+            if len(restored) != len(expected) * XYZ_TAG.size or set(XYZ_TAG.iter_unpack(restored)) != expected:
+                raise ValueError(f'{source}: {mode} did not reproduce the exact tagged map')
+            sizes = wire_sizes(wire, updates)
+            network = sum(sizes)
+            for profile, rates in PROFILES.items():
+                rate, peak, end = simulate(updates, sizes, rates, args.channel_bps)
+                writer.writerow([source.name, mode, args.batch, profile, observed,
+                                 len(expected), len(wire), network, 8 * network / observed,
+                                 rate, observed / encode_time / 1e6, len(expected) / decode_time / 1e6,
+                                 peak, end])
+
+
+if __name__ == '__main__':
+    main()

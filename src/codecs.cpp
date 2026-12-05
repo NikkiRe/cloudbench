@@ -3,16 +3,18 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <zstd.h>
 
 namespace cloudbench {
 namespace {
 constexpr unsigned header_size = 24;
 constexpr unsigned limit = 64 * 1024 * 1024;
-enum Method : std::uint8_t { raw, zstd, delta, dedup, millimeter };
+enum Method : std::uint8_t { raw, zstd, delta, dedup, millimeter, morton_map };
 void check(bool valid, const char *message) {
     if (!valid)
         throw std::invalid_argument(message);
@@ -31,6 +33,23 @@ size_t zcheck(size_t value) {
     if (ZSTD_isError(value))
         throw std::runtime_error(ZSTD_getErrorName(value));
     return value;
+}
+Bytes compress(View data, int level) {
+    Bytes out(ZSTD_compressBound(data.size()));
+    out.resize(zcheck(ZSTD_compress(out.data(), out.size(), data.data(),
+                                   data.size(), level)));
+    return out;
+}
+Bytes make_frame(View payload, Method method, bool grid, unsigned stride,
+                 unsigned input, unsigned kept) {
+    Bytes frame = {'C', 'L', 'D', 1, method, static_cast<uint8_t>(grid), 0, 0};
+    frame.reserve(header_size + payload.size());
+    append32(frame, stride);
+    append32(frame, input);
+    append32(frame, kept);
+    append32(frame, payload.size());
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    return frame;
 }
 // A byte lane holds the same byte of the same field across records. Modular
 // differencing preserves every bit, including float NaNs and signed zeros.
@@ -59,6 +78,13 @@ void put32(Bytes &dst, size_t off, uint32_t value) {
 constexpr int32_t grid_limit = 1 << 28;
 constexpr uint32_t zero_return = 0x80000000u;
 float from_mm(int32_t v) { return static_cast<float>(v / 1000.0); }
+bool exact_mm(uint32_t bits, int32_t &coordinate) {
+    double mm = double(std::bit_cast<float>(bits)) * 1000.;
+    if (!(std::abs(mm) <= grid_limit))
+        return false;
+    coordinate = static_cast<int32_t>(std::round(mm));
+    return std::bit_cast<uint32_t>(from_mm(coordinate)) == bits;
+}
 
 // Return false on the first coordinate that cannot be represented bit-exactly.
 bool millimeters(View records, unsigned stride, Bytes &out, bool inverse) {
@@ -80,12 +106,7 @@ bool millimeters(View records, unsigned stride, Bytes &out, bool inverse) {
                 xyz[axis] = v;
                 empty = false;
             } else {
-                float v = std::bit_cast<float>(bits);
-                double mm = double(v) * 1000.;
-                if (!(std::abs(mm) <= grid_limit))
-                    return false;
-                xyz[axis] = static_cast<int32_t>(std::round(mm));
-                if (std::bit_cast<uint32_t>(from_mm(xyz[axis])) != bits)
+                if (!exact_mm(bits, xyz[axis]))
                     return false;
                 if (xyz[axis] != 0)
                     empty = false;
@@ -207,22 +228,151 @@ Bytes pack(Block b, Method method) {
         data = lanes;
     }
     if (method != raw) {
-        compressed.resize(ZSTD_compressBound(data.size()));
-        compressed.resize(zcheck(
-            ZSTD_compress(compressed.data(), compressed.size(), data.data(),
-                          data.size(), method == millimeter ? 9 : 1)));
+        compressed = compress(data, method == millimeter ? 9 : 1);
         data = compressed;
     }
-    Bytes frame = {'C', 'L', 'D', 1, method, static_cast<uint8_t>(on_grid),
-                   0,   0};
-    frame.reserve(header_size + data.size());
-    append32(frame, b.stride);
-    append32(frame, b.records.size() / b.stride);
-    append32(frame, count);
-    append32(frame, data.size());
-    frame.insert(frame.end(), data.begin(), data.end());
-    return frame;
+    return make_frame(data, method, on_grid, b.stride,
+                      b.records.size() / b.stride, count);
 }
+
+constexpr auto map_stride = MapUpdateEncoder::record_size;
+constexpr uint32_t morton_axis_limit = 1u << 21;
+constexpr uint64_t morton_key_limit = uint64_t{1} << 63;
+constexpr size_t morton_origin_bytes = 12;
+constexpr size_t morton_max_point_bytes = 10; // Up to 9 for the key delta, one tag.
+
+uint64_t spread_bits(uint64_t bits) {
+    bits = (bits | bits << 32) & 0x001f00000000ffffULL;
+    bits = (bits | bits << 16) & 0x001f0000ff0000ffULL;
+    bits = (bits | bits << 8) & 0x100f00f00f00f00fULL;
+    bits = (bits | bits << 4) & 0x10c30c30c30c30c3ULL;
+    return (bits | bits << 2) & 0x1249249249249249ULL;
+}
+uint32_t compact_bits(uint64_t bits) {
+    bits &= 0x1249249249249249ULL;
+    bits = (bits ^ bits >> 2) & 0x10c30c30c30c30c3ULL;
+    bits = (bits ^ bits >> 4) & 0x100f00f00f00f00fULL;
+    bits = (bits ^ bits >> 8) & 0x001f0000ff0000ffULL;
+    bits = (bits ^ bits >> 16) & 0x001f00000000ffffULL;
+    return (bits ^ bits >> 32) & (morton_axis_limit - 1);
+}
+
+void append_key_delta(Bytes &out, uint64_t value) {
+    while (value >= 128) {
+        out.push_back(128 | (value & 127));
+        value >>= 7;
+    }
+    out.push_back(value);
+}
+uint64_t read_key_delta(View data, size_t &position) {
+    uint64_t value = 0;
+    for (unsigned shift = 0; shift < 63; shift += 7) {
+        check(position < data.size(), "truncated Morton delta");
+        auto byte = data[position++];
+        value |= uint64_t(byte & 127) << shift;
+        if (byte < 128) {
+            check(shift == 0 || byte != 0, "noncanonical Morton delta");
+            return value;
+        }
+    }
+    throw std::invalid_argument("invalid Morton delta");
+}
+
+// Store a shared integer origin, increasing Morton keys as deltas, and a
+// separate tag lane. Out-of-grid coordinates use the existing exact codec.
+Bytes pack_morton_map(View records) {
+    struct Point {
+        std::array<int32_t, 3> xyz;
+        uint8_t tag;
+    };
+    const auto count = records.size() / map_stride;
+    std::vector<Point> points;
+    points.reserve(count);
+    std::array<int32_t, 3> origin;
+    origin.fill(grid_limit);
+    for (size_t pos = 0; pos < records.size(); pos += map_stride) {
+        Point point;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            if (!exact_mm(read32(records, pos + 4 * axis), point.xyz[axis]))
+                return {};
+            origin[axis] = std::min(origin[axis], point.xyz[axis]);
+        }
+        point.tag = records[pos + 12];
+        points.push_back(point);
+    }
+    std::vector<std::pair<uint64_t, uint8_t>> entries;
+    entries.reserve(count);
+    for (const auto &point : points) {
+        uint64_t key = 0;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto coordinate = uint32_t(point.xyz[axis] - origin[axis]);
+            if (coordinate >= morton_axis_limit)
+                return {};
+            key |= spread_bits(coordinate) << axis;
+        }
+        entries.emplace_back(key, point.tag);
+    }
+    std::sort(entries.begin(), entries.end());
+    Bytes data;
+    data.reserve(morton_origin_bytes + 4 * count);
+    for (auto coordinate : origin)
+        append32(data, uint32_t(coordinate));
+    uint64_t last = 0;
+    for (const auto &entry : entries) {
+        const auto key = entry.first;
+        append_key_delta(data, key - last);
+        last = key;
+    }
+    for (const auto &entry : entries)
+        data.push_back(entry.second);
+    return make_frame(compress(data, 1), morton_map, false, map_stride, count,
+                      count);
+}
+
+Decoded unpack_morton_map(View frame) {
+    const auto count = read32(frame, 12);
+    const auto payload = frame.subspan(header_size);
+    check(zcheck(ZSTD_findFrameCompressedSize(payload.data(), payload.size())) ==
+              payload.size(), "extra Morton payload");
+    const auto size = ZSTD_getFrameContentSize(payload.data(), payload.size());
+    check(size >= morton_origin_bytes + 2 * size_t(count) &&
+              size <= morton_origin_bytes + morton_max_point_bytes * count,
+          "invalid Morton payload size");
+    Bytes data(size);
+    check(zcheck(ZSTD_decompress(data.data(), data.size(), payload.data(),
+                                 payload.size())) == size,
+          "decoded Morton length mismatch");
+
+    std::array<int32_t, 3> origin;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        origin[axis] = std::bit_cast<int32_t>(read32(data, axis * 4));
+        check(origin[axis] >= -grid_limit && origin[axis] <= grid_limit,
+              "invalid Morton origin");
+    }
+    View keys = View(data).subspan(morton_origin_bytes,
+                                   size - morton_origin_bytes - count);
+    View tags = View(data).last(count);
+    Bytes records;
+    records.reserve(size_t(count) * map_stride);
+    uint64_t key = 0;
+    size_t position = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto difference = read_key_delta(keys, position);
+        check(difference < morton_key_limit - key, "Morton key overflow");
+        check(!i || difference != 0 || tags[i - 1] < tags[i],
+              "invalid tag order for repeated Morton key");
+        key += difference;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            auto coordinate = origin[axis] + int32_t(compact_bits(key >> axis));
+            check(coordinate <= grid_limit, "invalid Morton coordinate");
+            append32(records, std::bit_cast<uint32_t>(from_mm(coordinate)));
+        }
+        records.push_back(tags[i]);
+    }
+    check(position == keys.size(), "extra Morton deltas");
+    return {std::move(records), map_stride, count};
+}
+
 Decoded unpack(View frame, Method method) {
     check(frame_size(frame) == frame.size() && frame[4] == method,
           "unexpected frame");
@@ -258,12 +408,19 @@ Decoded unpack(View frame, Method method) {
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
-              f[2] == 'D' && f[3] == 1 && f[4] <= millimeter &&
+              f[2] == 'D' && f[3] == 1 && f[4] <= morton_map &&
               (f[5] == 0 || (f[4] == millimeter && f[5] == 1)) && !f[6] &&
               !f[7],
           "bad frame header");
     unsigned stride = read32(f, 8), n = read32(f, 12), k = read32(f, 16),
              bytes = read32(f, 20);
+    if (f[4] == morton_map) {
+        check(stride == map_stride && n && n == k && n <= limit / map_stride &&
+                  bytes <= ZSTD_compressBound(morton_origin_bytes +
+                                               morton_max_point_bytes * n),
+              "invalid Morton frame dimensions");
+        return header_size + bytes;
+    }
     check(stride >= 12 && stride <= 4096 && n <= limit / stride && k <= n &&
               (f[4] == dedup ? n - k <= n / 5 : k == n) &&
               bytes <= ZSTD_compressBound(size_t(k) * stride +
@@ -286,4 +443,109 @@ Decoded MillimeterCodec::decode(View f) const { return unpack(f, millimeter); }
 std::string DedupCodec::name() const { return "dedup"; }
 Bytes DedupCodec::encode(Block b) const { return pack(b, dedup); }
 Decoded DedupCodec::decode(View f) const { return unpack(f, dedup); }
+
+size_t MapUpdateEncoder::Hash::operator()(const Record &point) const noexcept {
+    return std::hash<std::string_view>{}(
+        {reinterpret_cast<const char *>(point.data()), point.size()});
+}
+
+size_t MapUpdateEncoder::shard_index(size_t hash) noexcept {
+    return hash >> (std::numeric_limits<size_t>::digits - shard_bits);
+}
+
+size_t MapUpdateEncoder::slot(std::span<const Record> table, const Record &point,
+                              size_t hash) noexcept {
+    const auto mask = table.size() - 1;
+    auto index = hash & mask;
+    // Both bytes set to 0xff encode a NaN in X, excluded from map keys.
+    while (table[index] != point &&
+           !(table[index][2] == 0xff && table[index][3] == 0xff))
+        index = (index + 1) & mask;
+    return index;
+}
+
+void MapUpdateEncoder::reserve_points(Shard &shard, size_t count) {
+    auto &records = shard.records;
+    if (count <= records.size() - records.size() / 4)
+        return;
+    size_t capacity = std::max<size_t>(8, records.size());
+    while (count > capacity - capacity / 4) {
+        if (capacity > records.max_size() / 2)
+            throw std::length_error("map key capacity overflow");
+        capacity *= 2;
+    }
+    Record empty;
+    empty.fill(0xff);
+    std::vector<Record> grown(capacity, empty);
+    for (const auto &point : records) {
+        if (point != empty)
+            grown[slot(grown, point, Hash{}(point))] = point;
+    }
+    records.swap(grown);
+}
+
+Bytes MapUpdateEncoder::encode(Block block) {
+    check((block.stride == record_size || block.stride == 19) &&
+              block.records.size() <= limit &&
+              block.records.size() % block.stride == 0,
+          "expected packed XYZ+tag or Livox records");
+    const size_t tag_offset = block.stride == 19 ? 17 : 12;
+    std::unordered_set<Record, Hash> pending;
+    std::array<size_t, 1 << shard_bits> additional{};
+    Bytes updates;
+    for (size_t pos = 0; pos < block.records.size(); pos += block.stride) {
+        auto row = block.records.subspan(pos, block.stride);
+        Record key;
+        std::copy_n(row.begin(), 12, key.begin());
+        key[12] = row[tag_offset];
+        for (size_t axis = 0; axis < 12; axis += 4) {
+            auto bits = read32(row, axis);
+            check(std::isfinite(std::bit_cast<float>(bits)),
+                  "nonfinite XYZ in map input");
+            // +0 and -0 denote the same position; transmit the first sample.
+            if (bits == 0x80000000u)
+                key[axis + 3] = 0;
+        }
+        const auto hash = Hash{}(key);
+        const auto index = shard_index(hash);
+        const auto &records = seen[index].records;
+        if ((records.empty() || records[slot(records, key, hash)] != key) &&
+            pending.insert(key).second) {
+            updates.insert(updates.end(), row.begin(), row.begin() + 12);
+            updates.push_back(row[tag_offset]);
+            ++additional[index];
+        }
+    }
+    if (updates.empty())
+        return {};
+
+    // Publish the new keys only after successful validation and compression.
+    Bytes frame;
+    if (packing == MapPacking::morton)
+        frame = pack_morton_map(updates);
+    if (frame.empty())
+        frame = MillimeterCodec{}.encode({updates, record_size});
+    // Independent shards avoid temporarily doubling the whole table on growth.
+    for (size_t index = 0; index < seen.size(); ++index) {
+        auto &shard = seen[index];
+        if (shard.records.empty())
+            shard.count = 0;
+        reserve_points(shard, shard.count + additional[index]);
+    }
+    for (const auto &point : pending) {
+        const auto hash = Hash{}(point);
+        auto &shard = seen[shard_index(hash)];
+        shard.records[slot(shard.records, point, hash)] = point;
+        ++shard.count;
+    }
+    return frame;
+}
+
+Decoded decode_map_update(View frame) {
+    check(frame_size(frame) == frame.size() &&
+              read32(frame, 8) == MapUpdateEncoder::record_size,
+          "invalid map frame layout");
+    return frame[4] == morton_map ? unpack_morton_map(frame)
+                                  : MillimeterCodec{}.decode(frame);
+}
 } // namespace cloudbench
