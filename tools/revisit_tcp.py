@@ -97,7 +97,7 @@ def replay(args, counts, ready, first_at, restored):
     if args.align_range_mm:
         encode.append(f'--align-range-mm={args.align_range_mm}')
     if args.bcc:
-        encode.append('--bcc')
+        encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
     decode = [args.cloudstream, 'decode', 'map']
     total = sum(counts)
     source_duration = ready[-1]
@@ -154,6 +154,7 @@ def replay(args, counts, ready, first_at, restored):
     return {
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
+        'bcc_compact': args.bcc_compact,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms,
         'input_rate': args.rate, 'timestamp_field': args.timestamp_field,
         'input_duration_s': source_duration, 'channel_mbps': args.channel_mbps, 'frames': frames,
@@ -200,6 +201,8 @@ def main():
     parser.add_argument('--radius-mm', type=int, default=3)
     parser.add_argument('--grid-mm', type=int, default=5)
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
+    parser.add_argument('--bcc-compact', action='store_true',
+                        help='use BCC and try a compact exact lane for collision exceptions')
     parser.add_argument('--scans-per-frame', type=int, default=8)
     parser.add_argument('--flush-ms', type=int, default=22)
     parser.add_argument('--align', action='store_true')
@@ -216,6 +219,7 @@ def main():
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
+    args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)
     channel_bps = args.channel_mbps * 1e6
     if (args.rate is not None and args.rate <= 0) or not math.isfinite(channel_bps) or channel_bps <= 0:

@@ -30,6 +30,7 @@ int main(int argc, char **argv) try {
     bool align = false;
     bool frame_events = false;
     bool bcc = false;
+    bool bcc_compact = false;
     uint32_t alignment_range = 0;
     constexpr std::string_view range_option = "--align-range-mm=";
     while (argc > 4) {
@@ -40,6 +41,8 @@ int main(int argc, char **argv) try {
             frame_events = true;
         } else if (option == "--bcc" && !bcc) {
             bcc = true;
+        } else if (option == "--bcc-compact" && !bcc_compact) {
+            bcc_compact = true;
         } else if (option.starts_with(range_option) && !alignment_range) {
             alignment_range = parse(option.substr(range_option.size()));
             if (!alignment_range)
@@ -52,11 +55,12 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--align] [--align-range-mm=MM] [--frame-events] [--bcc]");
+            "[--align] [--align-range-mm=MM] [--frame-events] [--bcc|--bcc-compact]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
-    const auto packing = bcc ? MapPacking::morton_bcc : MapPacking::morton;
+    const auto packing = bcc_compact ? MapPacking::morton_bcc_compact :
+                         bcc ? MapPacking::morton_bcc : MapPacking::morton;
     RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || alignment_range, alignment_range,
                            packing);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;

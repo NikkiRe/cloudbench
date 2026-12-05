@@ -18,7 +18,7 @@ constexpr unsigned header_size = 24;
 constexpr unsigned limit = 64 * 1024 * 1024;
 enum Method : std::uint8_t {
     raw, zstd, delta, dedup, millimeter, morton_map, rounded_map,
-    compact_rounded_map, bcc_map
+    compact_rounded_map, bcc_map, bcc_exceptions_map
 };
 void check(bool valid, const char *message) {
     if (!valid)
@@ -530,8 +530,15 @@ bool grid_center(View point, int32_t step, std::span<uint8_t> center, bool bcc) 
     return true;
 }
 
-size_t compact_rounded_maximum(size_t count) {
-    return compact_rounded_prefix_size + morton_origin_bytes + count * map_stride;
+constexpr size_t exact_morton_prefix_size = 8;
+
+bool uses_bcc(MapPacking packing) {
+    return packing == MapPacking::morton_bcc || packing == MapPacking::morton_bcc_compact;
+}
+
+size_t compact_rounded_maximum(size_t count, bool exact_morton = false) {
+    const auto extra = exact_morton ? exact_morton_prefix_size + morton_origin_bytes : 0;
+    return compact_rounded_prefix_size + morton_origin_bytes + count * map_stride + extra;
 }
 
 Bytes pack_rounded_subframes(View centers, View exceptions, uint32_t step,
@@ -549,8 +556,42 @@ Bytes pack_rounded_subframes(View centers, View exceptions, uint32_t step,
     return make_frame(payload, rounded_map, false, map_stride, count, count);
 }
 
-Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, bool bcc) {
+// Append a millimeter Morton lane and a separate byte-exact float lane.
+// The float lane also preserves coordinates such as negative zero.
+Bytes compress_split_exceptions(Bytes &prefix, View records) {
+    if (records.empty())
+        return {};
+    auto millimeter = morton_data(records, 1);
+    size_t millimeter_count = records.size() / map_stride;
+    Bytes floating;
+    if (millimeter.empty()) {
+        Bytes integer_points;
+        for (size_t pos = 0; pos < records.size(); pos += map_stride) {
+            const auto row = records.subspan(pos, map_stride);
+            int32_t mm;
+            const auto exact = exact_mm(read32(row, 0), mm) && exact_mm(read32(row, 4), mm) &&
+                               exact_mm(read32(row, 8), mm);
+            auto &lane = exact ? integer_points : floating;
+            lane.insert(lane.end(), row.begin(), row.end());
+        }
+        if (floating.empty() || integer_points.empty())
+            return {};
+        millimeter = morton_data(integer_points, 1);
+        if (millimeter.empty())
+            return {};
+        millimeter_count = integer_points.size() / map_stride;
+    }
+    append32(prefix, millimeter_count);
+    append32(prefix, millimeter.size());
+    prefix.insert(prefix.end(), millimeter.begin(), millimeter.end());
+    const auto exact = transform(floating, map_stride, false);
+    prefix.insert(prefix.end(), exact.begin(), exact.end());
+    return compress(prefix, 1);
+}
+
+Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking packing) {
     const auto count = (centers.size() + exceptions.size()) / map_stride;
+    const auto bcc = uses_bcc(packing);
     if (!bcc && count > compact_rounded_point_limit)
         return pack_rounded_subframes(centers, exceptions, step, count);
 
@@ -567,16 +608,24 @@ Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, bool bcc) {
             remainder = combined;
         }
     }
-    const auto exact = transform(remainder, map_stride, false);
     Bytes data;
-    data.reserve(compact_rounded_prefix_size + grid.size() + exact.size());
+    data.reserve(compact_rounded_prefix_size + grid.size() + remainder.size());
     append32(data, step);
     append32(data, grid.empty() ? 0 : centers.size() / map_stride);
     append32(data, grid.size());
     data.insert(data.end(), grid.begin(), grid.end());
-    data.insert(data.end(), exact.begin(), exact.end());
-    return make_frame(compress(data, 1), bcc ? bcc_map : compact_rounded_map, false, map_stride,
-                      count, count);
+    {
+        const auto exact = transform(remainder, map_stride, false);
+        data.insert(data.end(), exact.begin(), exact.end());
+    }
+    auto payload = compress(data, 1);
+    if (packing == MapPacking::morton_bcc_compact) {
+        data.resize(compact_rounded_prefix_size + grid.size());
+        auto split = compress_split_exceptions(data, remainder);
+        if (!split.empty() && split.size() < payload.size())
+            return make_frame(split, bcc_exceptions_map, false, map_stride, count, count);
+    }
+    return make_frame(payload, bcc ? bcc_map : compact_rounded_map, false, map_stride, count, count);
 }
 
 Decoded unpack_rounded_map(View frame) {
@@ -613,21 +662,40 @@ Decoded unpack_rounded_map(View frame) {
 
 Decoded unpack_compact_rounded_map(View frame) {
     const auto count = read32(frame, 12);
-    const auto bcc = frame[4] == bcc_map;
+    const auto exact_morton = frame[4] == bcc_exceptions_map;
+    const auto bcc = frame[4] == bcc_map || exact_morton;
     const auto data = expand(frame.subspan(header_size), compact_rounded_prefix_size,
-                             compact_rounded_maximum(count));
+                             compact_rounded_maximum(count, exact_morton));
     const auto step = read32(data, 0), grid_count = read32(data, 4), grid_size = read32(data, 8);
     const auto body_size = data.size() - compact_rounded_prefix_size;
     check(step && step <= grid_limit && (!bcc || !(step % 2)) &&
               grid_count <= count && grid_size <= body_size &&
-              bool(grid_count) == bool(grid_size) &&
-              body_size - grid_size == size_t(count - grid_count) * map_stride,
+              bool(grid_count) == bool(grid_size),
           "invalid compact rounded map layout");
-    const auto remainder = View(data).subspan(compact_rounded_prefix_size + grid_size);
+    auto remainder = View(data).subspan(compact_rounded_prefix_size + grid_size);
+    uint32_t exact_count = 0;
+    View exact_keys;
+    if (exact_morton) {
+        check(remainder.size() >= exact_morton_prefix_size, "missing exact Morton layout");
+        exact_count = read32(remainder, 0);
+        const auto exact_size = read32(remainder, 4);
+        remainder = remainder.subspan(exact_morton_prefix_size);
+        check(exact_count && exact_count <= count - grid_count && exact_size <= remainder.size(),
+              "invalid exact Morton layout");
+        exact_keys = remainder.first(exact_size);
+        remainder = remainder.subspan(exact_size);
+    }
+    check(remainder.size() == size_t(count - grid_count - exact_count) * map_stride,
+          "invalid compact rounded map exact records");
     Bytes records;
     if (grid_count) {
         records = unpack_morton_data(View(data).subspan(compact_rounded_prefix_size, grid_size),
                                      grid_count, int32_t(step), bcc).records;
+    }
+    if (exact_count) {
+        records.reserve(size_t(count) * map_stride);
+        auto exact = unpack_morton_data(exact_keys, exact_count, 1).records;
+        records.insert(records.end(), exact.begin(), exact.end());
     }
     if (!remainder.empty()) {
         auto exact = transform(remainder, map_stride, true);
@@ -665,7 +733,7 @@ bool empty_map_key(View record) noexcept {
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
-              f[2] == 'D' && f[3] == 1 && f[4] <= bcc_map &&
+              f[2] == 'D' && f[3] == 1 && f[4] <= bcc_exceptions_map &&
               (f[5] == 0 || (f[4] == millimeter && f[5] == 1)) && !f[6] &&
               !f[7],
           "bad frame header");
@@ -687,9 +755,10 @@ size_t frame_size(View f) {
               "invalid rounded map frame dimensions");
         return header_size + bytes;
     }
-    if (f[4] == compact_rounded_map || f[4] == bcc_map) {
+    if (f[4] == compact_rounded_map || f[4] == bcc_map || f[4] == bcc_exceptions_map) {
+        const auto maximum = compact_rounded_maximum(n, f[4] == bcc_exceptions_map);
         check(stride == map_stride && n && n == k && n <= limit / map_stride &&
-                  bytes && bytes <= ZSTD_compressBound(compact_rounded_maximum(n)),
+                  bytes && bytes <= ZSTD_compressBound(maximum),
               "invalid compact rounded map frame dimensions");
         return header_size + bytes;
     }
@@ -725,7 +794,7 @@ MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm)
     : packing(packing), grid_mm(grid_mm) {
     check(grid_mm <= grid_limit && (!grid_mm || packing != MapPacking::millimeter),
           "invalid map grid step");
-    check(packing != MapPacking::morton_bcc || (grid_mm && !(grid_mm % 2)),
+    check(!uses_bcc(packing) || (grid_mm && !(grid_mm % 2)),
           "body-centered grid needs a positive even grid edge");
 }
 
@@ -775,7 +844,7 @@ size_t MapUpdateEncoder::representative_slot(const RepresentativeShard &shard,
         if (shard.hashes[index] == hash) {
             Record reconstructed;
             if (grid_center(shard.originals[index], int32_t(grid_mm), reconstructed,
-                            packing == MapPacking::morton_bcc) &&
+                            uses_bcc(packing)) &&
                 reconstructed == center)
                 break;
         }
@@ -879,7 +948,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
         }
 
         Record center;
-        if (!grid_center(key, int32_t(grid_mm), center, packing == MapPacking::morton_bcc)) {
+        if (!grid_center(key, int32_t(grid_mm), center, uses_bcc(packing))) {
             append(exceptions, original);
             continue;
         }
@@ -920,7 +989,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
     // Publish the new keys only after successful validation and compression.
     Bytes frame;
     if (grid_mm)
-        frame = pack_rounded_map(updates, exceptions, grid_mm, packing == MapPacking::morton_bcc);
+        frame = pack_rounded_map(updates, exceptions, grid_mm, packing);
     else if (packing == MapPacking::morton)
         frame = pack_morton_map(updates);
     if (frame.empty())
@@ -970,7 +1039,7 @@ Decoded decode_map_update(View frame) {
           "invalid map frame layout");
     if (frame[4] == rounded_map)
         return unpack_rounded_map(frame);
-    if (frame[4] == compact_rounded_map || frame[4] == bcc_map)
+    if (frame[4] == compact_rounded_map || frame[4] == bcc_map || frame[4] == bcc_exceptions_map)
         return unpack_compact_rounded_map(frame);
     if (frame[4] == morton_map)
         return unpack_morton_map(frame);

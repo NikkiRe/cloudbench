@@ -47,7 +47,7 @@ def replay(args, framed, wire, restored, radius, grid, group):
     if args.align_range_mm and radius:
         encode.append(f'--align-range-mm={args.align_range_mm}')
     if args.bcc:
-        encode.append('--bcc')
+        encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
     decode = [args.cloudstream.resolve(), 'decode', 'map']
     timings = []
     peaks = []
@@ -96,7 +96,7 @@ def measure(args, counts, work, scorer, reference):
         header += ['tolerance_m', *FUSED_FIELDS, 'collision_fraction']
     if args.input_rate:
         header += ['input_rate', 'modeled_network_mbps']
-    header += ['bcc', 'mss', 'packet_overhead_bytes']
+    header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
@@ -134,7 +134,7 @@ def measure(args, counts, work, scorer, reference):
                 failed.append(f'radius {radius} mm: modeled bitrate {rate:.6g} Mbit/s exceeds '
                               f'{args.max_network_mbps:g} Mbit/s {setting}')
             row += [args.input_rate, rate]
-        row += [int(args.bcc), args.mss, args.packet_overhead_bytes]
+        row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact)]
         writer.writerow(row)
         sys.stdout.flush()
     return failed
@@ -151,6 +151,8 @@ def main():
     parser.add_argument('--grid-mm', type=int, nargs='+', default=[0],
                         help='one or more grid steps in mm')
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
+    parser.add_argument('--bcc-compact', action='store_true',
+                        help='use BCC and try a compact exact lane for collision exceptions')
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
                         help='one or more counts of scans to group in a wire frame')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
@@ -171,6 +173,7 @@ def main():
                         help='fail if either codec process exceeds this peak RSS in MiB')
     add_network_options(parser)
     args = parser.parse_args()
+    args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)
     if args.repeats <= 0 or any(not 0 <= grid <= 2**28 for grid in args.grid_mm):
         parser.error('repeats must be positive and grid-mm between 0 and 2^28')

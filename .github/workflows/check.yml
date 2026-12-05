@@ -39,6 +39,6 @@ jobs:
       - name: Replay rate and novelty bursts
         run: >-
           python3 tools/map_soak.py build/cloudstream --seconds 0.6 --batch 2048
-          --mode revisit --cloudrevisit build/cloudrevisit --grid-mm 14 --bcc --radius-mm 3
+          --mode revisit --cloudrevisit build/cloudrevisit --grid-mm 14 --bcc-compact --radius-mm 3
           --new-points 64 --peak-new-points 176 --scans-per-frame 8 --flush-ms 22 --align
           --cloudquality build/cloudquality --cycle-seconds 0.4 --peak-seconds 0.15

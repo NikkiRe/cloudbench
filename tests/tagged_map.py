@@ -277,6 +277,38 @@ def check_bcc():
         assert original[3] == rounded[3] and math.dist(original[:3], rounded[:3]) <= 0.008
 
 
+def check_bcc_compact_exceptions():
+    rng = random.Random(7405)
+    offsets = [(x, y, z) for x in range(-3, 4) for y in range(-3, 4) for z in range(-3, 4)]
+    points = []
+    for cell in range(120):
+        x, y = 14 * (cell % 12), 14 * (cell // 12)
+        points.append((x / 1000, y / 1000, 0, 7))
+        for dx, dy, dz in rng.sample(offsets, 32):
+            points.append(((x + dx) / 1000, (y + dy) / 1000, dz / 1000, 7))
+    signed_zero = (-0.0, 0.0012345, 0.0015678, 7)
+    points.append(signed_zero)
+    data = tagged(points)
+    layout = ['13', str(len(points)), '14']
+    baseline = subprocess.check_output([STREAM, 'encode', 'map-bcc', *layout], input=data)
+    compact = subprocess.check_output([STREAM, 'encode', 'map-bcc-compact', *layout], input=data)
+    assert baseline[4] == 8 and compact[4] == 9 and len(compact) < len(baseline)
+    decode = [STREAM, 'decode', 'map']
+    output = subprocess.check_output(decode, input=compact)
+    expected = subprocess.check_output(decode, input=baseline)
+    records = lambda blob: sorted(blob[pos:pos + 13] for pos in range(0, len(blob), 13))
+    assert records(output) == records(expected)
+    assert XYZ_TAG.pack(*signed_zero) in records(output)
+    for invalid in (compact[:-1], compact[:4] + b'\x08' + compact[5:]):
+        assert subprocess.run(decode, input=invalid, capture_output=True).returncode
+
+    independent = tagged([(0.0, 0.0, 0.0, 9), (0.014, 0.0, 0.0, 9)])
+    fallback = subprocess.check_output(
+        [STREAM, 'encode', 'map-bcc-compact', '13', '2', '14'], input=independent)
+    assert fallback[4] == 8
+    assert subprocess.check_output(decode, input=fallback + compact) == independent + output
+
+
 if __name__ == '__main__':
     check_stream()
     check_tolerance()
@@ -285,3 +317,4 @@ if __name__ == '__main__':
     check_grid_representative_growth()
     check_fused_replay()
     check_bcc()
+    check_bcc_compact_exceptions()

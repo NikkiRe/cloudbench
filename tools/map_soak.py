@@ -109,9 +109,11 @@ def synthetic_tracks(count, separation_mm):
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
            grid_mm, *, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
            flush_ms=0, align_range_mm=None, shift_mm=1, peak_novel=None,
-           cycle_seconds=15, peak_seconds=2, bcc=False, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD,
+           cycle_seconds=15, peak_seconds=2, bcc=False, bcc_compact=False, mss=TCP_MSS,
+           packet_overhead=PACKET_OVERHEAD,
            summary_only=False):
-    bcc = bcc or mode == 'map-bcc'
+    bcc_compact = bcc_compact or mode == 'map-bcc-compact'
+    bcc = bcc or bcc_compact or mode == 'map-bcc'
     peak_novel = novel if peak_novel is None else peak_novel
     maximum_novel = max(novel, peak_novel)
     chunk = math.ceil(8192 / maximum_novel) * maximum_novel
@@ -310,7 +312,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 if align_range_mm:
                     encode.append(f'--align-range-mm={align_range_mm}')
                 if bcc:
-                    encode.append('--bcc')
+                    encode.append('--bcc-compact' if bcc_compact else '--bcc')
             with incoming, subprocess.Popen(encode, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE) as encoder, subprocess.Popen(
                          [stream, 'decode', 'map'], stdin=incoming,
@@ -362,7 +364,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                       'mss': mss, 'packet_overhead_bytes': packet_overhead,
                       'cycle_seconds': None if fixed_rate else cycle_seconds,
                       'peak_seconds': None if fixed_rate else peak_seconds,
-                      'grid_mm': grid_mm, 'bcc': bcc, 'radius_mm': radius_mm, 'scans_per_frame': group,
+                      'grid_mm': grid_mm, 'bcc': bcc, 'bcc_compact': bcc_compact,
+                      'radius_mm': radius_mm, 'scans_per_frame': group,
                       'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
                       'shift_mm': shift_mm if revisit else None,
                       'synthetic_input': observations is None, 'flush_ms': flush_ms, **stats},
@@ -375,10 +378,13 @@ def main():
     parser.add_argument('observations', type=Path, nargs='?',
                         help='packed source capture, defaults to a built-in synthetic surface')
     parser.add_argument('--seconds', type=float, required=True)
-    parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid', 'map-bcc', 'revisit'),
+    parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid', 'map-bcc',
+                                           'map-bcc-compact', 'revisit'),
                         default='map-morton')
     parser.add_argument('--grid-mm', type=int, help='grid edge in millimeters')
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid in revisit mode')
+    parser.add_argument('--bcc-compact', action='store_true',
+                        help='use BCC and try a compact exact lane in revisit mode')
     parser.add_argument('--cloudrevisit', type=Path, help='sender executable for revisit')
     parser.add_argument('--radius-mm', type=int, help='match radius for jittered scans')
     parser.add_argument('--scans-per-frame', type=int, default=1)
@@ -404,6 +410,7 @@ def main():
     parser.add_argument('--summary-only', action='store_true', help='emit only the final JSON report')
     add_network_options(parser)
     args = parser.parse_args()
+    args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('seconds must be positive and finite')
@@ -418,13 +425,14 @@ def main():
         parser.error('peak duration must be positive and shorter than one finite cycle')
     if args.grid_mm is not None and not 1 <= args.grid_mm <= 2**28:
         parser.error('grid-mm must be between 1 and 2^28')
-    if args.mode in ('map-grid', 'map-bcc') and args.grid_mm is None:
-        parser.error('map-grid and map-bcc require grid-mm')
-    if args.grid_mm is not None and args.mode not in ('map-grid', 'map-bcc', 'revisit'):
-        parser.error('grid-mm requires map-grid, map-bcc or revisit mode')
+    grid_modes = ('map-grid', 'map-bcc', 'map-bcc-compact')
+    if args.mode in grid_modes and args.grid_mm is None:
+        parser.error(f'{args.mode} requires grid-mm')
+    if args.grid_mm is not None and args.mode not in (*grid_modes, 'revisit'):
+        parser.error('grid-mm requires a grid mode or revisit')
     if args.bcc and args.mode != 'revisit':
         parser.error('--bcc requires revisit mode')
-    if (args.bcc or args.mode == 'map-bcc') and (not args.grid_mm or args.grid_mm % 2):
+    if (args.bcc or args.mode in ('map-bcc', 'map-bcc-compact')) and (not args.grid_mm or args.grid_mm % 2):
         parser.error('a body-centered grid requires a positive even grid edge')
     if args.mode == 'revisit':
         if not args.cloudrevisit or args.radius_mm is None or not 2 <= args.radius_mm <= 400:
@@ -452,6 +460,7 @@ def main():
            flush_ms=args.flush_ms, align_range_mm=args.align_range_mm,
            shift_mm=1 if args.shift_mm is None else args.shift_mm, peak_novel=args.peak_new_points,
            cycle_seconds=args.cycle_seconds, peak_seconds=args.peak_seconds, bcc=args.bcc,
+           bcc_compact=args.bcc_compact,
            mss=args.mss, packet_overhead=args.packet_overhead_bytes, summary_only=args.summary_only)
 
 
