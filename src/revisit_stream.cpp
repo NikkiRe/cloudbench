@@ -27,16 +27,30 @@ uint32_t parse(std::string_view text) {
 } // namespace
 
 int main(int argc, char **argv) try {
-    const bool align = argc > 1 && std::string_view(argv[argc - 1]) == "--align";
-    if (align)
+    bool align = false;
+    uint32_t alignment_range = 0;
+    constexpr std::string_view range_option = "--align-range-mm=";
+    while (argc > 4) {
+        const std::string_view option(argv[argc - 1]);
+        if (option == "--align" && !align) {
+            align = true;
+        } else if (option.starts_with(range_option) && !alignment_range) {
+            alignment_range = parse(option.substr(range_option.size()));
+            if (!alignment_range)
+                throw std::invalid_argument("alignment range must be positive");
+        } else {
+            break;
+        }
         --argc;
+    }
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
-            "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] [--align]");
+            "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
+            "[--align] [--align-range-mm=MM]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
-    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align);
+    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || alignment_range, alignment_range);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;
     const auto flush_ms = argc == 6 ? parse(argv[5]) : 0;
     if (!scans_per_frame)

@@ -55,11 +55,15 @@ double residual_squared(const Offset &observed, const Offset &shift) {
 
 } // namespace
 
-RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans)
+RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
+                               uint32_t alignment_range_mm)
     : encoder(MapPacking::morton, grid_mm), radius(radius_mm / 1000.0),
-      cell_width(2 * radius), align_scans(align_scans) {
+      alignment_range(alignment_range_mm ? alignment_range_mm / 1000.0 : radius),
+      cell_width(2 * alignment_range), align_scans(align_scans) {
     if (align_scans && !radius)
         throw std::invalid_argument("scan alignment needs a positive revisit radius");
+    if (alignment_range_mm && (!align_scans || alignment_range_mm < radius_mm))
+        throw std::invalid_argument("alignment range needs alignment and must cover the revisit radius");
 }
 
 uint64_t RevisitEncoder::cell_hash(const Cell &cell) noexcept {
@@ -81,10 +85,6 @@ uint32_t RevisitEncoder::signature(const Cell &cell, uint64_t hash) noexcept {
 
 uint32_t RevisitEncoder::Bucket::count() const noexcept {
     return (signature & bucket_count_mask) / bucket_increment;
-}
-
-bool RevisitEncoder::Bucket::saturated() const noexcept {
-    return count() == bucket_limit;
 }
 
 size_t RevisitEncoder::slot(std::span<const Bucket> buckets, const Cell &cell,
@@ -170,6 +170,7 @@ void RevisitEncoder::queue_scan(Block scan) {
         std::optional<Cell> cell;
         uint32_t offset;
         Id candidate = no_entry;
+        uint8_t primary_count = 0;
         uint8_t cell_count = 0;
         bool index_update = false;
         bool exact = false;
@@ -213,6 +214,7 @@ void RevisitEncoder::queue_scan(Block scan) {
         points.push_back({xyz, cell, static_cast<uint32_t>(offset)});
         const auto *bucket = cell ? find_cell(*cell) : nullptr;
         if (bucket) {
+            points.back().primary_count = static_cast<uint8_t>(bucket->count());
             for (auto id = bucket->head; id != no_entry; id = installed[id].next) {
                 if (installed[id].xyz == xyz) {
                     installed[id].claim = scan_epoch | exact_claim;
@@ -225,11 +227,12 @@ void RevisitEncoder::queue_scan(Block scan) {
     }
 
     const double squared_radius = radius * radius;
-    const auto visit = [&](const Observation &point, auto use_candidate) {
+    const auto visit = [&](const Observation &point, double reach, auto use_candidate) {
+        const auto limit = reach * reach;
         std::array<int32_t, 3> lower, upper;
         for (size_t axis = 0; axis < 3; ++axis) {
-            lower[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] - radius) / cell_width));
-            upper[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] + radius) / cell_width));
+            lower[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] - reach) / cell_width));
+            upper[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] + reach) / cell_width));
         }
         bool complete = true;
         for (auto x = lower[0]; x <= upper[0]; ++x) {
@@ -238,14 +241,14 @@ void RevisitEncoder::queue_scan(Block scan) {
                     const auto *bucket = find_cell(Cell{{x, y, z}, point.cell->tag});
                     if (!bucket)
                         continue;
-                    complete &= !bucket->saturated();
+                    complete &= bucket->count() != bucket_limit;
                     for (auto id = bucket->head; id != no_entry; id = installed[id].next) {
                         const auto &entry = installed[id];
                         Offset delta;
                         for (size_t axis = 0; axis < 3; ++axis) {
                             delta[axis] = double(point.xyz[axis]) - entry.xyz[axis];
                         }
-                        if (norm_squared(delta) <= squared_radius && !use_candidate(id, delta))
+                        if (norm_squared(delta) <= limit && !use_candidate(id, delta))
                             return false;
                     }
                 }
@@ -275,7 +278,7 @@ void RevisitEncoder::queue_scan(Block scan) {
             size_t hits = 0;
             Id candidate = no_entry;
             Offset offset{};
-            const auto complete = visit(point, [&](Id id, const Offset &delta) {
+            const auto complete = visit(point, alignment_range, [&](Id id, const Offset &delta) {
                 if (installed[id].claim == (scan_epoch | exact_claim)) {
                     hits = 2;
                     return false;
@@ -324,11 +327,12 @@ void RevisitEncoder::queue_scan(Block scan) {
         }
     }
 
+    const auto matching_range = shift ? alignment_range : radius;
     for (auto &point : points) {
         if (installed.empty() || point.exact || !point.cell)
             continue;
         size_t hits = 0;
-        const auto complete = visit(point, [&](Id id, const Offset &delta) {
+        const auto complete = visit(point, matching_range, [&](Id id, const Offset &delta) {
             if (shift && residual_squared(delta, *shift) > residual_bound)
                 return true;
             auto &claim = installed[id].claim;
@@ -360,8 +364,9 @@ void RevisitEncoder::queue_scan(Block scan) {
         newly_queued.push_back(&point);
         if (!point.cell)
             continue;
-        const auto *bucket = find_cell(*point.cell);
-        if (bucket && bucket->saturated())
+        // Buckets stay fixed until new points have been selected. Their counts
+        // from the exact pass are still valid for sizing the pending updates.
+        if (point.primary_count == bucket_limit)
             continue;
         const auto hash = cell_hash(*point.cell);
         auto index = static_cast<size_t>(hash) & scan_mask;
@@ -369,9 +374,8 @@ void RevisitEncoder::queue_scan(Block scan) {
             index = (index + 1) & scan_mask;
         if (scan_slots[index] == no_entry) {
             scan_slots[index] = static_cast<Id>(i);
-            if (bucket)
-                point.cell_count = static_cast<uint8_t>(bucket->count());
-            else
+            point.cell_count = point.primary_count;
+            if (!point.primary_count)
                 ++additional[shard_for(hash)];
         }
         auto &cell_count = points[scan_slots[index]].cell_count;

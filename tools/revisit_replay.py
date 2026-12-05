@@ -51,6 +51,8 @@ def replay(args, framed, radius):
               str(args.scans_per_frame)]
     if args.align and radius:
         encode.append('--align')
+    if args.align_range_mm and radius:
+        encode.append(f'--align-range-mm={args.align_range_mm}')
     decode = [args.cloudstream.resolve(), 'decode', 'map']
     timings = []
     peaks = []
@@ -74,6 +76,8 @@ def main():
     parser.add_argument('--grid-mm', type=int, default=0)
     parser.add_argument('--scans-per-frame', type=int, default=1)
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
+    parser.add_argument('--align-range-mm', type=int,
+                        help='allow wider matches only after fitting a coherent translation')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--measure-rss', action='store_true')
     parser.add_argument('--fused-reference', type=Path)
@@ -86,6 +90,10 @@ def main():
         parser.error('scans-per-frame must be a positive unsigned 32-bit integer')
     if any(not 0 <= radius < 2**32 for radius in args.radius_mm):
         parser.error('radius-mm must be an unsigned 32-bit integer')
+    if args.align_range_mm is not None and not (
+            1 <= args.align_range_mm < 2**32 and
+            1 <= max(args.radius_mm) <= args.align_range_mm):
+        parser.error('align-range-mm must cover all positive radii and fit in an unsigned 32-bit integer')
     if not math.isfinite(args.tolerance_m) or args.tolerance_m < 0:
         parser.error('tolerance-m must be finite and nonnegative')
     if not args.fused_reference and (args.tolerance_m or args.reference_stride != 13):
@@ -106,7 +114,8 @@ def main():
         reference.sort()
 
     writer = csv.writer(sys.stdout)
-    header = ['scans', 'scans_per_frame', 'observed', 'radius_mm', 'grid_mm', 'align', 'map_points',
+    header = ['scans', 'scans_per_frame', 'observed', 'radius_mm', 'grid_mm', 'align',
+              'align_range_mm', 'map_points',
               'wire_frames', 'app_bytes', 'network_bytes', 'network_bits_per_observation',
               'network_mbps_at_60k', 'network_mbps_at_1m',
               'encode_cli_mpps', 'decode_cli_mpps']
@@ -122,8 +131,10 @@ def main():
         if len(restored) != XYZ_TAG.size * points:
             raise ValueError('decoded map count disagrees with transmitted updates')
         bits = 8 * network / observed
+        alignment = bool(radius and (args.align or args.align_range_mm))
+        alignment_range = (args.align_range_mm or radius) if alignment else 0
         row = [len(counts), args.scans_per_frame, observed, radius, args.grid_mm,
-               int(args.align and radius != 0), points, frames,
+               int(alignment), alignment_range, points, frames,
                len(wire), network, bits, bits * 0.06, bits, observed / encoded / 1e6,
                points / decoded / 1e6]
         if args.measure_rss:

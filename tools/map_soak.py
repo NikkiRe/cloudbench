@@ -57,11 +57,12 @@ def load_tracks(source, stride, count, separation_mm=0):
 
 
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
-           grid_mm, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
-           flush_ms=0):
+           grid_mm, *, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
+           flush_ms=0, align_range_mm=None, shift_mm=1):
     chunk = math.ceil(8192 / novel) * novel
+    match_range = align_range_mm or radius_mm
     positions, millimeters = load_tracks(observations, stride, batch + chunk,
-                                         2 * radius_mm + 2 if radius_mm else 0)
+                                         2 * match_range + 2 if match_range else 0)
     seed = millimeters[batch:]
     x, y, z = zip(*(point[:3] for point in millimeters))
     min_x, max_x = min(x), max(x)
@@ -74,11 +75,11 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
     if any(max(abs(c) for c in point[:3]) >= 8_192_000 for point in millimeters):
         raise ValueError('seed points exceed the exact millimeter range of the generated track')
     repeated = [b''.join(XYZ_TAG.pack(*point) for point in positions[:batch - novel])]
-    if radius_mm:
+    if radius_mm and shift_mm:
         repeated = [b''.join(XYZ_TAG.pack(x + dx / 1000, y + dy / 1000,
                                          z + dz / 1000, tag)
                              for x, y, z, tag in positions[:batch - novel])
-                    for dx, dy, dz in product((-1, 1), repeat=3)]
+                    for dx, dy, dz in product((-shift_mm, shift_mm), repeat=3)]
     first = b''.join(XYZ_TAG.pack(*point) for point in positions[:batch])
     input_scans = queue.Queue()
     expected = queue.Queue()
@@ -236,6 +237,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 encode = [revisit, '13', str(radius_mm), str(grid_mm or 0), str(group), str(flush_ms)]
                 if align:
                     encode.append('--align')
+                if align_range_mm:
+                    encode.append(f'--align-range-mm={align_range_mm}')
             with incoming, subprocess.Popen([stream, 'decode', 'map'], stdin=incoming,
                                              stdout=subprocess.PIPE) as decoder, subprocess.Popen(
                          encode, stdin=subprocess.PIPE,
@@ -299,7 +302,9 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
     print(json.dumps({'elapsed_s': time.monotonic() - start, 'mode': mode,
                       'new_points_per_batch': novel, 'fixed_input_rate': fixed_rate,
                       'grid_mm': grid_mm, 'radius_mm': radius_mm, 'scans_per_frame': group,
-                      'align': align, 'flush_ms': flush_ms, **stats}, indent=2), flush=True)
+                      'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
+                      'shift_mm': shift_mm if revisit else None,
+                      'flush_ms': flush_ms, **stats}, indent=2), flush=True)
 
 
 def main():
@@ -314,6 +319,9 @@ def main():
     parser.add_argument('--radius-mm', type=int, help='match radius for jittered scans')
     parser.add_argument('--scans-per-frame', type=int, default=1)
     parser.add_argument('--align', action='store_true', help='also estimate coherent scan shifts')
+    parser.add_argument('--align-range-mm', type=int,
+                        help='allow wider matches only after fitting a coherent translation')
+    parser.add_argument('--shift-mm', type=int, help='shift repeated observations on each axis (default 1)')
     parser.add_argument('--flush-ms', type=int, default=0,
                         help='send partial groups when this many milliseconds elapse')
     parser.add_argument('--cloudquality', type=Path,
@@ -340,21 +348,28 @@ def main():
     if args.mode == 'revisit':
         if not args.cloudrevisit or args.radius_mm is None or not 2 <= args.radius_mm <= 400:
             parser.error('revisit needs cloudrevisit and radius-mm between 2 and 400 for the jitter fixture')
+        if args.align_range_mm is not None and not args.radius_mm <= args.align_range_mm <= 400:
+            parser.error('align-range-mm must cover radius-mm and be at most 400 for the jitter fixture')
+        shift_mm = 1 if args.shift_mm is None else args.shift_mm
+        if shift_mm < 0 or 3 * shift_mm**2 >= (args.align_range_mm or args.radius_mm)**2:
+            parser.error('the three-axis fixture shift must fit inside the configured match range')
         if (not 1 <= args.scans_per_frame < 2**32 or
                 args.batch * args.scans_per_frame * XYZ_TAG.size > 64 * 1024**2):
             parser.error('a group must contain at least one scan and fit into 64 MiB')
         if not 0 <= args.flush_ms < 2**32:
             parser.error('flush-ms must be an unsigned 32-bit integer')
     elif (args.cloudrevisit or args.radius_mm is not None or args.scans_per_frame != 1 or
-          args.align or args.flush_ms):
+          args.align or args.flush_ms or args.align_range_mm is not None or args.shift_mm is not None):
         parser.error('revisit options require revisit mode')
     if args.cloudquality and args.grid_mm is None:
         parser.error('cloudquality requires a rounded map')
     runner(args.seconds, args.mode, args.cloudstream.resolve(), args.observations,
            args.stride, args.batch, novel, args.rate, args.grid_mm,
-           args.cloudrevisit.resolve() if args.cloudrevisit else None, args.radius_mm,
-           args.scans_per_frame, args.align,
-           args.cloudquality.resolve() if args.cloudquality else None, args.flush_ms)
+           revisit=args.cloudrevisit.resolve() if args.cloudrevisit else None,
+           radius_mm=args.radius_mm, group=args.scans_per_frame, align=args.align,
+           scorer=args.cloudquality.resolve() if args.cloudquality else None,
+           flush_ms=args.flush_ms, align_range_mm=args.align_range_mm,
+           shift_mm=1 if args.shift_mm is None else args.shift_mm)
 
 
 if __name__ == '__main__':

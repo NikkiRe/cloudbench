@@ -33,10 +33,12 @@ def decode(wire):
     return set(rows)
 
 
-def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False):
+def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False, align_range=None):
     command = [revisit, str(record.size), str(radius), str(grid), str(group)]
     if align:
         command.append('--align')
+    if align_range is not None:
+        command.append(f'--align-range-mm={align_range}')
     wire = subprocess.check_output(command, input=framed(scans, record))
     expected = {point.unpack(point.pack(*p)) for p in expected}
     assert decode(wire) == expected
@@ -117,6 +119,16 @@ unseen = points(-0.3)
 novel = points(-0.2978)
 run([anchors + unseen, anchors + novel], anchors + unseen)
 run([anchors + unseen, anchors + novel], anchors + unseen + novel, align=True)
+
+large_shift = [(x + 0.006, y, z, tag) for x, y, z, tag in anchors[:-1]]
+outside = [(anchors[-1][0] + 0.012, 0, 0, 1)]
+run([anchors, large_shift + outside], anchors + large_shift + outside, align=True)
+run([anchors, large_shift + outside], anchors + outside, align_range=8, group=2)
+split_shift = [(x + (-1)**i * 0.006, y, z, tag)
+               for i, (x, y, z, tag) in enumerate(anchors)]
+run([anchors, split_shift], anchors + split_shift, align_range=8)
+assert subprocess.run([revisit, '13', '3', '0', '--align-range-mm=2'],
+                      capture_output=True).returncode
 
 if os.name == 'posix':
     # A slow partial scan must not hold an earlier complete scan in memory

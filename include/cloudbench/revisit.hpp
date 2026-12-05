@@ -13,8 +13,10 @@ namespace cloudbench {
 class RevisitEncoder {
   public:
     static constexpr std::size_t max_update_bytes = 64 * 1024 * 1024;
+    // An explicit alignment range permits larger displacements only after
+    // finding a coherent translation. The radius still controls its residual.
     explicit RevisitEncoder(std::uint32_t radius_mm, std::uint32_t grid_mm = 0,
-                            bool align_scans = false);
+                            bool align_scans = false, std::uint32_t alignment_range_mm = 0);
     // One call per registered scan. A failed call leaves prior scans queued.
     void queue_scan(Block scan);
     // Emit one update for all queued scans. Call on the latency deadline even
@@ -36,7 +38,6 @@ class RevisitEncoder {
         std::uint32_t signature{};
         Id head = no_entry;
         std::uint32_t count() const noexcept;
-        bool saturated() const noexcept;
     };
     struct Shard {
         std::vector<Bucket> buckets;
@@ -58,6 +59,7 @@ class RevisitEncoder {
 
     MapUpdateEncoder encoder;
     double radius;
+    double alignment_range;
     double cell_width;
     bool align_scans;
     std::array<Shard, 1 << shard_bits> cells;
