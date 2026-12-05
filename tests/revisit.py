@@ -179,6 +179,13 @@ with tempfile.TemporaryDirectory() as work:
     exact, fuzzy = list(csv.DictReader(raw.splitlines()))
     assert (exact['scans'], exact['map_points'], exact['extra']) == ('3', '3', '1')
     assert (fuzzy['map_points'], fuzzy['missing'], fuzzy['extra']) == ('2', '0', '0')
+    sweep = subprocess.check_output(
+        [*command, '--radius-mm', '3', '--grid-mm', '5', '7', '--scans-per-frame', '1', '3'],
+        text=True)
+    rows = list(csv.DictReader(sweep.splitlines()))
+    assert [(row['grid_mm'], row['scans_per_frame'], row['wire_frames']) for row in rows] == [
+        ('5', '1', '2'), ('5', '3', '1'), ('7', '1', '2'), ('7', '3', '1')]
+    assert all(row['map_points'] == '2' and row['collision_fraction'] == '0.0' for row in rows)
     gated = subprocess.run(
         [*command, '--radius-mm', '0', '3', '--max-collision-fraction', '0.1',
          '--input-rate', '100', '--max-network-mbps', '0.000001'],

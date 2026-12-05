@@ -7,6 +7,7 @@ import os
 import statistics
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -38,9 +39,8 @@ def wire_metrics(path):
     return points, network, frames, total
 
 
-def replay(args, framed, wire, restored, radius):
-    encode = [args.cloudrevisit.resolve(), str(args.stride), str(radius), str(args.grid_mm),
-              str(args.scans_per_frame)]
+def replay(args, framed, wire, restored, radius, grid, group):
+    encode = [args.cloudrevisit.resolve(), str(args.stride), str(radius), str(grid), str(group)]
     if args.align and radius:
         encode.append('--align')
     if args.align_range_mm and radius:
@@ -96,37 +96,39 @@ def measure(args, counts, work, scorer, reference):
     writer.writerow(header)
     observed = sum(counts)
     failed = []
-    for radius in args.radius_mm:
-        encoded, decoded, send_rss, recv_rss = replay(args, framed, wire, restored, radius)
+    for radius, grid, group in product(args.radius_mm, args.grid_mm, args.scans_per_frame):
+        encoded, decoded, send_rss, recv_rss = replay(args, framed, wire, restored,
+                                                      radius, grid, group)
         points, network, frames, app = wire_metrics(wire)
         if restored.stat().st_size != XYZ_TAG.size * points:
             raise ValueError('decoded map count disagrees with transmitted updates')
         bits = 8 * network / observed
         alignment = bool(radius and (args.align or args.align_range_mm))
         alignment_range = (args.align_range_mm or radius) if alignment else 0
-        row = [len(counts), args.scans_per_frame, observed, radius, args.grid_mm,
+        row = [len(counts), group, observed, radius, grid,
                int(alignment), alignment_range, points, frames,
                app, network, bits, bits * 0.06, bits, observed / encoded / 1e6,
                points / decoded / 1e6]
+        setting = f'(grid {grid} mm, {group} scans/frame)'
         if args.measure_rss:
             row += [send_rss, recv_rss]
         if args.max_rss_mib is not None:
             for role, peak in [('encoder', send_rss), ('decoder', recv_rss)]:
                 if peak > args.max_rss_mib:
                     failed.append(f'radius {radius} mm: {role} RSS {peak:.3f} MiB exceeds '
-                                  f'{args.max_rss_mib:g} MiB')
+                                  f'{args.max_rss_mib:g} MiB {setting}')
         if args.fused_reference:
             quality = score_map(args, restored, points, scorer, reference)
             collisions = (int(quality['missing']) + int(quality['extra'])) / int(quality['reference'])
             if args.max_collision_fraction is not None and collisions > args.max_collision_fraction:
                 failed.append(f'radius {radius} mm: collision fraction {collisions:.6g} exceeds '
-                              f'{args.max_collision_fraction:g}')
+                              f'{args.max_collision_fraction:g} {setting}')
             row += [args.tolerance_m, *(quality[field] for field in FUSED_FIELDS), collisions]
         if args.input_rate:
             rate = bits * args.input_rate / 1e6
             if args.max_network_mbps is not None and rate > args.max_network_mbps:
                 failed.append(f'radius {radius} mm: modeled bitrate {rate:.6g} Mbit/s exceeds '
-                              f'{args.max_network_mbps:g} Mbit/s')
+                              f'{args.max_network_mbps:g} Mbit/s {setting}')
             row += [args.input_rate, rate]
         writer.writerow(row)
         sys.stdout.flush()
@@ -141,8 +143,10 @@ def main():
     parser.add_argument('scan_metadata', type=Path, help='JSON counts or frames with count fields')
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
     parser.add_argument('--radius-mm', type=int, nargs='+', default=[0])
-    parser.add_argument('--grid-mm', type=int, default=0)
-    parser.add_argument('--scans-per-frame', type=int, default=1)
+    parser.add_argument('--grid-mm', type=int, nargs='+', default=[0],
+                        help='one or more grid steps in mm')
+    parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
+                        help='one or more counts of scans to group in a wire frame')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
     parser.add_argument('--align-range-mm', type=int,
                         help='allow wider matches only after fitting a coherent translation')
@@ -160,9 +164,9 @@ def main():
     parser.add_argument('--max-rss-mib', type=float,
                         help='fail if either codec process exceeds this peak RSS in MiB')
     args = parser.parse_args()
-    if args.repeats <= 0 or not 0 <= args.grid_mm <= 2**28:
+    if args.repeats <= 0 or any(not 0 <= grid <= 2**28 for grid in args.grid_mm):
         parser.error('repeats must be positive and grid-mm between 0 and 2^28')
-    if not 1 <= args.scans_per_frame < 2**32:
+    if any(not 1 <= group < 2**32 for group in args.scans_per_frame):
         parser.error('scans-per-frame must be a positive unsigned 32-bit integer')
     if any(not 0 <= radius < 2**32 for radius in args.radius_mm):
         parser.error('radius-mm must be an unsigned 32-bit integer')

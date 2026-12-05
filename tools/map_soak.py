@@ -217,6 +217,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                             any(int(result[field]) for field in errors)):
                         raise ValueError(f'whole-map verification failed: {result}')
                     stats['offline_verification_s'] = time.monotonic() - begin
+                    stats['map_max_shift_mm'] = 1000 * float(result['max_shift_m'])
+                    stats['map_rmse_mm'] = 1000 * float(result['matched_rmse_m'])
                     return
                 reference.seek(0)
                 restored.seek(0)

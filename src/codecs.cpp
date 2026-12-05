@@ -315,55 +315,60 @@ uint64_t read_key_delta(View data, size_t &position) {
 Bytes morton_data(View records, int32_t step) {
     if (records.empty())
         return {};
-    struct Point {
-        std::array<int32_t, 3> xyz;
+    struct Entry {
+        // Keep X and Y here until the frame origin is known and the key is ready.
+        union {
+            std::array<int32_t, 2> xy;
+            uint64_t key;
+        };
+        int32_t z;
         uint8_t tag;
     };
     const auto count = records.size() / map_stride;
-    std::vector<Point> points;
-    points.reserve(count);
+    std::vector<Entry> entries;
+    entries.reserve(count);
     std::array<int32_t, 3> origin;
     origin.fill(grid_limit);
     for (size_t pos = 0; pos < records.size(); pos += map_stride) {
-        Point point;
+        std::array<int32_t, 3> xyz;
         for (size_t axis = 0; axis < 3; ++axis) {
-            if (!exact_mm(read32(records, pos + 4 * axis), point.xyz[axis]))
+            if (!exact_mm(read32(records, pos + 4 * axis), xyz[axis]))
                 return {};
             if (step != 1) {
-                if (point.xyz[axis] % step)
+                if (xyz[axis] % step)
                     return {};
-                point.xyz[axis] /= step;
+                xyz[axis] /= step;
             }
-            origin[axis] = std::min(origin[axis], point.xyz[axis]);
+            origin[axis] = std::min(origin[axis], xyz[axis]);
         }
-        point.tag = records[pos + 12];
-        points.push_back(point);
+        entries.push_back({.xy = {xyz[0], xyz[1]}, .z = xyz[2], .tag = records[pos + 12]});
     }
-    std::vector<std::pair<uint64_t, uint8_t>> entries;
-    entries.reserve(count);
-    for (const auto &point : points) {
+    for (auto &entry : entries) {
+        const std::array xyz{entry.xy[0], entry.xy[1], entry.z};
         uint64_t key = 0;
         for (size_t axis = 0; axis < 3; ++axis) {
-            const auto coordinate = uint32_t(point.xyz[axis] - origin[axis]);
+            const auto coordinate = uint32_t(xyz[axis] - origin[axis]);
             if (coordinate >= morton_axis_limit)
                 return {};
             key |= spread_bits(coordinate) << axis;
         }
-        entries.emplace_back(key, point.tag);
+        entry.key = key;
     }
-    std::sort(entries.begin(), entries.end());
+    std::ranges::sort(entries, {}, [](const Entry &entry) {
+        return std::pair(entry.key, entry.tag);
+    });
     Bytes data;
     data.reserve(morton_origin_bytes + 4 * count);
     for (auto coordinate : origin)
         append32(data, uint32_t(coordinate));
     uint64_t last = 0;
     for (const auto &entry : entries) {
-        const auto key = entry.first;
+        const auto key = entry.key;
         append_key_delta(data, key - last);
         last = key;
     }
     for (const auto &entry : entries)
-        data.push_back(entry.second);
+        data.push_back(entry.tag);
     return data;
 }
 
