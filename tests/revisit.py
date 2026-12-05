@@ -132,6 +132,10 @@ run([anchors, split_shift], anchors + split_shift, align_range=8)
 assert subprocess.run([revisit, '13', '3', '0', '--align-range-mm=2'],
                       capture_output=True).returncode
 
+# Both candidates fit the wide search, but only one fits the narrower retry.
+distractors = [(x - 0.007, y, z, tag) for x, y, z, tag in anchors]
+run([anchors + distractors, large_shift], anchors + distractors, align_range=16)
+
 # The upper cell is crowded but lies outside the corrected residual
 # neighborhood of the point in the lower cell.
 dense_neighbor = points(*(0.028 + i * 0.00001 for i in range(40)))

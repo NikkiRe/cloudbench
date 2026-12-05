@@ -279,11 +279,14 @@ void RevisitEncoder::queue_scan(Block scan) {
         return complete;
     };
 
-    std::optional<Offset> shift;
-    auto residual_bound = squared_radius / 4;
-    if (align_scans && !installed.empty()) {
+    struct Alignment {
+        Offset shift;
+        double squared_residual;
+    };
+    const auto fit_translation = [&](double reach, bool require_majority) -> std::optional<Alignment> {
         constexpr size_t sample_limit = 192;
         constexpr size_t minimum_votes = 24;
+        const auto residual_bound = squared_radius / 4;
         const auto step = std::max<size_t>(1, (points.size() + sample_limit - 1) / sample_limit);
         std::vector<std::pair<Id, Offset>> sampled_pairs;
         sampled_pairs.reserve(sample_limit);
@@ -300,7 +303,7 @@ void RevisitEncoder::queue_scan(Block scan) {
             size_t hits = 0;
             Id candidate = no_entry;
             Offset offset{};
-            const auto complete = visit(point, alignment_range, nullptr, 0,
+            const auto complete = visit(point, reach, nullptr, 0,
                                         [&](Id id, const Offset &delta) {
                 if (installed[id].claim == (scan_epoch | exact_claim)) {
                     hits = 2;
@@ -339,27 +342,43 @@ void RevisitEncoder::queue_scan(Block scan) {
                 if (error <= residual_bound)
                     residuals.push_back(error);
             }
-            if (4 * residuals.size() >= 3 * votes.size() && 2 * residuals.size() >= sampled) {
+            const auto support = 2 * residuals.size();
+            const bool enough_support = require_majority ? support > sampled : support >= sampled;
+            if (4 * residuals.size() >= 3 * votes.size() && enough_support) {
                 auto percentile = residuals.begin() + (residuals.size() - 1) * 9 / 10;
                 std::nth_element(residuals.begin(), percentile, residuals.end());
                 // Allow a margin above observed noise while keeping the
                 // residual tolerance between one quarter and half a radius.
-                residual_bound = std::clamp(*percentile * 2.25, squared_radius / 16, residual_bound);
-                shift = median;
+                const auto bound = std::clamp(*percentile * 2.25, squared_radius / 16,
+                                              residual_bound);
+                return Alignment{median, bound};
             }
+        }
+        return std::nullopt;
+    };
+
+    std::optional<Alignment> alignment;
+    double fitted_range = alignment_range;
+    if (align_scans && !installed.empty()) {
+        alignment = fit_translation(fitted_range, false);
+        if (!alignment && fitted_range > radius) {
+            // A wide window can make otherwise consistent votes ambiguous.
+            // Refit once within a smaller window before using the plain radius.
+            fitted_range = std::max(radius, fitted_range * 0.75);
+            alignment = fit_translation(fitted_range, true);
         }
     }
 
-    const auto *correction = shift ? &*shift : nullptr;
-    const auto matching_range = correction ? alignment_range : radius;
-    const auto residual_radius = correction ? std::sqrt(residual_bound) : 0.0;
+    const auto *correction = alignment ? &alignment->shift : nullptr;
+    const auto matching_range = alignment ? fitted_range : radius;
+    const auto residual_radius = alignment ? std::sqrt(alignment->squared_residual) : 0.0;
     for (auto &point : points) {
         if (installed.empty() || point.exact || !point.cell)
             continue;
         size_t hits = 0;
         const auto complete = visit(point, matching_range, correction, residual_radius,
                                     [&](Id id, const Offset &delta) {
-            if (correction && residual_squared(delta, *correction) > residual_bound)
+            if (alignment && residual_squared(delta, alignment->shift) > alignment->squared_residual)
                 return true;
             auto &claim = installed[id].claim;
             ++hits;
