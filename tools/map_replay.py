@@ -60,13 +60,15 @@ def simulate(counts, frames, rates, channel):
     return 8 * sum(frames) / arrival / 1e6, peak_wait * 1000, max(departure - arrival, 0) * 1000
 
 
-def replay(executable, mode, data, stride, batch, repeats):
+def replay(executable, mode, data, stride, batch, repeats, grid_mm=None):
     encodings = []
     decodings = []
+    encode = [executable, 'encode', mode, str(stride), str(batch)]
+    if mode == 'map-grid':
+        encode.append(str(grid_mm))
     for _ in range(repeats):
         start = time.perf_counter()
-        wire = subprocess.check_output(
-            [executable, 'encode', mode, str(stride), str(batch)], input=data)
+        wire = subprocess.check_output(encode, input=data)
         encoded = time.perf_counter()
         restored = subprocess.check_output([executable, 'decode', 'map'], input=wire)
         decoded = time.perf_counter()
@@ -83,6 +85,7 @@ def main():
     parser.add_argument('--batch', type=int, default=8192)
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--channel-bps', type=int, default=2_000_000)
+    parser.add_argument('--grid-mm', type=int, help='also evaluate map-grid at this step')
     parser.add_argument('--fused-reference', type=Path,
                         help='independent reference map for a single registered input')
     parser.add_argument('--reference-stride', type=int, choices=(13, 19), default=13)
@@ -92,6 +95,8 @@ def main():
     args = parser.parse_args()
     if min(args.batch, args.repeats, args.channel_bps) <= 0:
         parser.error('batch, repeats, and channel-bps must be positive')
+    if args.grid_mm is not None and not 1 <= args.grid_mm <= 2**28:
+        parser.error('grid-mm must be between 1 and 2^28')
     if not math.isfinite(args.tolerance_m) or args.tolerance_m < 0:
         parser.error('tolerance-m must be finite and nonnegative')
     limit = args.max_collision_fraction
@@ -117,32 +122,58 @@ def main():
               'app_bytes', 'network_bytes', 'network_bits_per_observation',
               'network_mbps', 'encode_cli_mpps', 'decode_cli_mpps',
               'network_peak_wait_ms', 'network_final_lag_ms']
+    grid_bound = None
+    modes = ['map', 'map-morton']
+    if args.grid_mm is not None:
+        grid_bound = math.nextafter(math.sqrt(3) * args.grid_mm / 2000, math.inf)
+        modes.append('map-grid')
+        header += ['grid_mm', 'source_shifted', 'source_max_shift_m']
     if fused is not None:
         header += ['fused_tolerance_m', *(f'fused_{field}' for field in FUSED_FIELDS),
                    'fused_collision_fraction']
     writer.writerow(header)
-    collision_fraction = None
+    failed = []
     for source in args.inputs:
         data = source.read_bytes()
         if not data or len(data) % args.stride:
             parser.error(f'{source}: expected complete packed records')
         observed = len(data) // args.stride
         expected, updates = reference_map(data, args.stride, args.batch)
-        quality_columns = []
-        for mode in ('map', 'map-morton'):
+        exact_quality = None
+        for mode in modes:
             wire, restored, encode_time, decode_time = replay(
-                args.cloudstream.resolve(), mode, data, args.stride, args.batch, args.repeats)
+                args.cloudstream.resolve(), mode, data, args.stride, args.batch,
+                args.repeats, args.grid_mm)
             actual = set(XYZ_TAG.iter_unpack(restored))
-            if len(restored) != len(expected) * XYZ_TAG.size or actual != expected:
+            if len(restored) != len(expected) * XYZ_TAG.size or len(actual) != len(expected):
+                raise ValueError(f'{source}: {mode} changed the tagged map count or multiplicity')
+            grid_mode = mode == 'map-grid'
+            columns = []
+            if grid_mode:
+                decoded = sorted(actual)
+                source_quality = compare(sorted(expected), decoded, grid_bound)
+                if source_quality['matched'] != len(expected):
+                    raise ValueError(f'{source}: {mode} exceeded its source error bound')
+                columns += [args.grid_mm, source_quality['shifted'], source_quality['max_shift_m']]
+            elif actual != expected:
                 raise ValueError(f'{source}: {mode} did not reproduce the exact tagged map')
-            # Both modes reproduce the same tagged map. Score its decoded points
-            # once and use a stable order when several tolerant matches are possible.
-            if fused is not None and not quality_columns:
-                decoded = sorted(actual) if args.tolerance_m else actual
-                quality = compare(fused, decoded, args.tolerance_m)
+            elif grid_bound is not None:
+                columns += ['', 0, 0.0]
+            if fused is not None:
+                if grid_mode:
+                    quality = compare(fused, decoded, args.tolerance_m)
+                else:
+                    # The exact modes reproduce the same unordered tagged map.
+                    if exact_quality is None:
+                        exact_quality = compare(fused, sorted(actual) if args.tolerance_m else actual,
+                                                args.tolerance_m)
+                    quality = exact_quality
                 collision_fraction = (quality['missing'] + quality['extra']) / len(fused)
-                quality_columns = [args.tolerance_m, *(quality[field] for field in FUSED_FIELDS),
-                                   collision_fraction]
+                if limit is not None and collision_fraction > limit:
+                    failed.append(f'{mode} fused collision fraction {collision_fraction:.6g} '
+                                  f'exceeds {limit:.6g}')
+                columns += [args.tolerance_m, *(quality[field] for field in FUSED_FIELDS),
+                            collision_fraction]
             sizes = wire_sizes(wire, updates)
             network = sum(sizes)
             for profile, rates in PROFILES.items():
@@ -150,9 +181,9 @@ def main():
                 writer.writerow([source.name, mode, args.batch, profile, observed,
                                  len(expected), len(wire), network, 8 * network / observed,
                                  rate, observed / encode_time / 1e6, len(expected) / decode_time / 1e6,
-                                 peak, end, *quality_columns])
-    if limit is not None and collision_fraction > limit:
-        parser.exit(1, f'fused collision fraction {collision_fraction:.6g} exceeds {limit:.6g}\n')
+                                 peak, end, *columns])
+    if failed:
+        parser.exit(1, '\n'.join(failed) + '\n')
 
 
 if __name__ == '__main__':

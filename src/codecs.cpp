@@ -14,7 +14,9 @@ namespace cloudbench {
 namespace {
 constexpr unsigned header_size = 24;
 constexpr unsigned limit = 64 * 1024 * 1024;
-enum Method : std::uint8_t { raw, zstd, delta, dedup, millimeter, morton_map };
+enum Method : std::uint8_t {
+    raw, zstd, delta, dedup, millimeter, morton_map, rounded_map
+};
 void check(bool valid, const char *message) {
     if (!valid)
         throw std::invalid_argument(message);
@@ -71,7 +73,7 @@ Bytes transform(View records, unsigned stride, bool inverse) {
     }
     return out;
 }
-void put32(Bytes &dst, size_t off, uint32_t value) {
+void put32(std::span<uint8_t> dst, size_t off, uint32_t value) {
     for (unsigned j = 0; j < 4; ++j)
         dst[off + j] = value >> (8 * j);
 }
@@ -240,6 +242,7 @@ constexpr uint32_t morton_axis_limit = 1u << 21;
 constexpr uint64_t morton_key_limit = uint64_t{1} << 63;
 constexpr size_t morton_origin_bytes = 12;
 constexpr size_t morton_max_point_bytes = 10; // Up to 9 for the key delta, one tag.
+constexpr size_t rounded_prefix_size = 8;
 
 uint64_t spread_bits(uint64_t bits) {
     bits = (bits | bits << 32) & 0x001f00000000ffffULL;
@@ -280,7 +283,7 @@ uint64_t read_key_delta(View data, size_t &position) {
 
 // Store a shared integer origin, increasing Morton keys as deltas, and a
 // separate tag lane. Out-of-grid coordinates use the existing exact codec.
-Bytes pack_morton_map(View records) {
+Bytes pack_morton_map(View records, int32_t step = 1) {
     struct Point {
         std::array<int32_t, 3> xyz;
         uint8_t tag;
@@ -295,6 +298,11 @@ Bytes pack_morton_map(View records) {
         for (size_t axis = 0; axis < 3; ++axis) {
             if (!exact_mm(read32(records, pos + 4 * axis), point.xyz[axis]))
                 return {};
+            if (step != 1) {
+                if (point.xyz[axis] % step)
+                    return {};
+                point.xyz[axis] /= step;
+            }
             origin[axis] = std::min(origin[axis], point.xyz[axis]);
         }
         point.tag = records[pos + 12];
@@ -329,7 +337,7 @@ Bytes pack_morton_map(View records) {
                       count);
 }
 
-Decoded unpack_morton_map(View frame) {
+Decoded unpack_morton_map(View frame, int32_t step = 1) {
     const auto count = read32(frame, 12);
     const auto payload = frame.subspan(header_size);
     check(zcheck(ZSTD_findFrameCompressedSize(payload.data(), payload.size())) ==
@@ -363,9 +371,11 @@ Decoded unpack_morton_map(View frame) {
               "invalid tag order for repeated Morton key");
         key += difference;
         for (size_t axis = 0; axis < 3; ++axis) {
-            auto coordinate = origin[axis] + int32_t(compact_bits(key >> axis));
-            check(coordinate <= grid_limit, "invalid Morton coordinate");
-            append32(records, std::bit_cast<uint32_t>(from_mm(coordinate)));
+            const auto cell = origin[axis] + int32_t(compact_bits(key >> axis));
+            const auto coordinate = int64_t(cell) * step;
+            check(coordinate >= -grid_limit && coordinate <= grid_limit,
+                  "invalid Morton coordinate");
+            append32(records, std::bit_cast<uint32_t>(from_mm(int32_t(coordinate))));
         }
         records.push_back(tags[i]);
     }
@@ -405,10 +415,81 @@ Decoded unpack(View frame, Method method) {
     }
     return {std::move(data), stride, count};
 }
+
+bool grid_center(View point, int32_t step, std::span<uint8_t> center) {
+    center[12] = point[12];
+    for (size_t axis = 0; axis < 12; axis += 4) {
+        const double value = std::bit_cast<float>(read32(point, axis));
+        const auto cell = std::round(value * 1000 / step);
+        const auto millimeters = cell * step;
+        if (std::abs(millimeters) > grid_limit)
+            return false;
+        const auto coordinate = from_mm(int32_t(millimeters));
+        const auto bits = std::bit_cast<uint32_t>(coordinate);
+        int32_t restored;
+        if (!exact_mm(bits, restored) || restored != millimeters ||
+            std::abs(coordinate - value) > step / 2000.0)
+            return false;
+        put32(center, axis, bits);
+    }
+    return true;
+}
+
+Bytes pack_rounded_map(View centers, View exceptions, uint32_t step) {
+    Bytes grid;
+    if (!centers.empty()) {
+        grid = pack_morton_map(centers, int32_t(step));
+        if (grid.empty())
+            grid = pack({centers, map_stride}, millimeter);
+    }
+    Bytes exact;
+    if (!exceptions.empty())
+        exact = pack({exceptions, map_stride}, delta);
+    Bytes payload;
+    payload.reserve(rounded_prefix_size + grid.size() + exact.size());
+    append32(payload, step);
+    append32(payload, grid.size());
+    payload.insert(payload.end(), grid.begin(), grid.end());
+    payload.insert(payload.end(), exact.begin(), exact.end());
+    const auto count = (centers.size() + exceptions.size()) / map_stride;
+    return make_frame(payload, rounded_map, false, map_stride, count, count);
+}
+
+Decoded unpack_rounded_map(View frame) {
+    const auto payload = frame.subspan(header_size);
+    const auto step = read32(payload, 0), grid_size = read32(payload, 4);
+    check(step && step <= grid_limit &&
+              grid_size <= payload.size() - rounded_prefix_size,
+          "invalid rounded map layout");
+    const auto grid = payload.subspan(rounded_prefix_size, grid_size);
+    const auto exact = payload.subspan(rounded_prefix_size + grid_size);
+    const auto expected = read32(frame, 12);
+    auto verify_part = [](View part, Method method, bool centers) {
+        if (part.empty())
+            return 0u;
+        check(frame_size(part) == part.size() && read32(part, 8) == map_stride &&
+                  (part[4] == method || (centers && part[4] == morton_map)),
+              "invalid rounded map subframe");
+        return read32(part, 12);
+    };
+    check(verify_part(grid, millimeter, true) + verify_part(exact, delta, false) ==
+              expected,
+          "rounded map point count mismatch");
+    if (grid.empty())
+        return unpack(exact, delta);
+    auto decoded = grid[4] == morton_map ? unpack_morton_map(grid, step)
+                                         : unpack(grid, millimeter);
+    if (!exact.empty()) {
+        auto tail = unpack(exact, delta);
+        decoded.records.insert(decoded.records.end(), tail.records.begin(), tail.records.end());
+    }
+    decoded.input_count = expected;
+    return decoded;
+}
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
-              f[2] == 'D' && f[3] == 1 && f[4] <= morton_map &&
+              f[2] == 'D' && f[3] == 1 && f[4] <= rounded_map &&
               (f[5] == 0 || (f[4] == millimeter && f[5] == 1)) && !f[6] &&
               !f[7],
           "bad frame header");
@@ -419,6 +500,15 @@ size_t frame_size(View f) {
                   bytes <= ZSTD_compressBound(morton_origin_bytes +
                                                morton_max_point_bytes * n),
               "invalid Morton frame dimensions");
+        return header_size + bytes;
+    }
+    if (f[4] == rounded_map) {
+        constexpr auto subframe_overhead = rounded_prefix_size + 2 * header_size;
+        check(stride == map_stride && n && n == k && n <= limit / map_stride &&
+                  bytes >= rounded_prefix_size + header_size &&
+                  bytes <= subframe_overhead +
+                               2 * ZSTD_compressBound(size_t(n) * (map_stride + 1)),
+              "invalid rounded map frame dimensions");
         return header_size + bytes;
     }
     check(stride >= 12 && stride <= 4096 && n <= limit / stride && k <= n &&
@@ -447,6 +537,12 @@ Decoded DedupCodec::decode(View f) const { return unpack(f, dedup); }
 size_t MapUpdateEncoder::Hash::operator()(const Record &point) const noexcept {
     return std::hash<std::string_view>{}(
         {reinterpret_cast<const char *>(point.data()), point.size()});
+}
+
+MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm)
+    : packing(packing), grid_mm(grid_mm) {
+    check(grid_mm <= grid_limit && (!grid_mm || packing == MapPacking::morton),
+          "invalid map grid step");
 }
 
 size_t MapUpdateEncoder::shard_index(size_t hash) noexcept {
@@ -492,12 +588,22 @@ Bytes MapUpdateEncoder::encode(Block block) {
     const size_t tag_offset = block.stride == 19 ? 17 : 12;
     std::unordered_set<Record, Hash> pending;
     std::array<size_t, 1 << shard_bits> additional{};
-    Bytes updates;
+    decltype(representatives) new_representatives;
+    std::vector<Record> resolved;
+    Bytes updates, exceptions;
+    auto append = [](Bytes &out, const Record &point) {
+        out.insert(out.end(), point.begin(), point.end());
+    };
+    auto contains = [this](const Record &point, size_t hash) {
+        const auto &records = seen[shard_index(hash)].records;
+        return !records.empty() && records[slot(records, point, hash)] == point;
+    };
     for (size_t pos = 0; pos < block.records.size(); pos += block.stride) {
         auto row = block.records.subspan(pos, block.stride);
-        Record key;
-        std::copy_n(row.begin(), 12, key.begin());
-        key[12] = row[tag_offset];
+        Record original;
+        std::copy_n(row.begin(), 12, original.begin());
+        original[12] = row[tag_offset];
+        auto key = original;
         for (size_t axis = 0; axis < 12; axis += 4) {
             auto bits = read32(row, axis);
             check(std::isfinite(std::bit_cast<float>(bits)),
@@ -507,21 +613,50 @@ Bytes MapUpdateEncoder::encode(Block block) {
                 key[axis + 3] = 0;
         }
         const auto hash = Hash{}(key);
-        const auto index = shard_index(hash);
-        const auto &records = seen[index].records;
-        if ((records.empty() || records[slot(records, key, hash)] != key) &&
-            pending.insert(key).second) {
-            updates.insert(updates.end(), row.begin(), row.begin() + 12);
-            updates.push_back(row[tag_offset]);
-            ++additional[index];
+        if (contains(key, hash) || !pending.insert(key).second)
+            continue;
+        ++additional[shard_index(hash)];
+        if (!grid_mm) {
+            append(updates, original);
+            continue;
+        }
+
+        Record center;
+        if (!grid_center(key, int32_t(grid_mm), center)) {
+            append(exceptions, original);
+            continue;
+        }
+        const auto current = new_representatives.find(center);
+        const auto previous = representatives.find(center);
+        if (key == center) {
+            // The center may have been used for an earlier point. Emit that
+            // point's original position so the map now contains both positions.
+            if (current != new_representatives.end()) {
+                append(exceptions, current->second);
+                new_representatives.erase(current);
+            } else if (previous != representatives.end()) {
+                append(exceptions, previous->second);
+                resolved.push_back(center);
+            } else {
+                append(updates, center);
+            }
+        } else if (current != new_representatives.end() ||
+                   previous != representatives.end() || pending.contains(center) ||
+                   contains(center, Hash{}(center))) {
+            append(exceptions, original);
+        } else {
+            new_representatives.emplace(center, original);
+            append(updates, center);
         }
     }
-    if (updates.empty())
+    if (pending.empty())
         return {};
 
     // Publish the new keys only after successful validation and compression.
     Bytes frame;
-    if (packing == MapPacking::morton)
+    if (grid_mm)
+        frame = pack_rounded_map(updates, exceptions, grid_mm);
+    else if (packing == MapPacking::morton)
         frame = pack_morton_map(updates);
     if (frame.empty())
         frame = MillimeterCodec{}.encode({updates, record_size});
@@ -532,12 +667,18 @@ Bytes MapUpdateEncoder::encode(Block block) {
             shard.count = 0;
         reserve_points(shard, shard.count + additional[index]);
     }
+    const auto representative_count = representatives.size() + new_representatives.size();
+    if (representative_count > representatives.bucket_count())
+        representatives.reserve(std::max(representative_count, 2 * representatives.size()));
     for (const auto &point : pending) {
         const auto hash = Hash{}(point);
         auto &shard = seen[shard_index(hash)];
         shard.records[slot(shard.records, point, hash)] = point;
         ++shard.count;
     }
+    representatives.merge(new_representatives);
+    for (const auto &center : resolved)
+        representatives.erase(center);
     return frame;
 }
 
@@ -545,7 +686,10 @@ Decoded decode_map_update(View frame) {
     check(frame_size(frame) == frame.size() &&
               read32(frame, 8) == MapUpdateEncoder::record_size,
           "invalid map frame layout");
-    return frame[4] == morton_map ? unpack_morton_map(frame)
-                                  : MillimeterCodec{}.decode(frame);
+    if (frame[4] == rounded_map)
+        return unpack_rounded_map(frame);
+    if (frame[4] == morton_map)
+        return unpack_morton_map(frame);
+    return MillimeterCodec{}.decode(frame);
 }
 } // namespace cloudbench

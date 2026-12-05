@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cloudbench {
@@ -67,11 +68,12 @@ enum class MapPacking { millimeter, morton };
 // One encoder per ordered map stream. Positions must already share a frame.
 // Input is packed XYZ+tag (13 bytes) or packed Livox (19 bytes). Output is a
 // frame of new XYZ+tag records, or no bytes if the map has not changed.
+// With Morton packing, a nonzero grid_mm enables bounded-error map updates.
 class MapUpdateEncoder {
   public:
     static constexpr std::uint32_t record_size = 13;
-    explicit MapUpdateEncoder(MapPacking packing = MapPacking::millimeter)
-        : packing(packing) {}
+    explicit MapUpdateEncoder(MapPacking packing = MapPacking::millimeter,
+                              std::uint32_t grid_mm = 0);
     Bytes encode(Block);
 
   private:
@@ -89,7 +91,10 @@ class MapUpdateEncoder {
                             std::size_t hash) noexcept;
     static void reserve_points(Shard &, std::size_t count);
     MapPacking packing;
+    std::uint32_t grid_mm;
     std::array<Shard, 1 << shard_bits> seen;
+    // Original records represented by a rounded center that had no input yet.
+    std::unordered_map<Record, Record, Hash> representatives;
 };
 Decoded decode_map_update(View frame);
 

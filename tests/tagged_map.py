@@ -121,6 +121,40 @@ def check_morton():
     assert subprocess.check_output([STREAM, 'decode', 'map'], input=packed) == signed_zero
 
 
+def check_grid():
+    first = (0.001, 0.001, 0.001, 7)
+    neighbor = (0.002, 0.002, 0.002, 7)
+    center = (0, 0, 0, 7)
+    tagged_center = (0, 0, 0, 8)
+    exact_first = (0.010, 0, 0, 7)
+    exact_neighbor = (0.011, 0, 0, 7)
+    negative = (-0.0092, -0.0093, -0.0094, 17)
+    negative_center = (-0.010, -0.010, -0.010, 17)
+    off_grid_range = (1e20, 2e20, -3e20, 9)
+    points = [first, neighbor, center, center, (*first[:3], 8), exact_first,
+              exact_neighbor, negative, off_grid_range, first, neighbor, center]
+    expected = [first, neighbor, center, tagged_center, exact_first, exact_neighbor,
+                negative_center, off_grid_range]
+    decode = [STREAM, 'decode', 'map']
+    # Resolve a center within the same batch and in a later batch.
+    for batch in (1, 2, 4, len(points)):
+        encode = [STREAM, 'encode', 'map-grid', '13', str(batch), '10']
+        stream = subprocess.check_output(encode, input=tagged(points))
+        assert stream[4] == 6
+        restored = subprocess.check_output(decode, input=stream)
+        assert len(restored) == len(expected) * XYZ_TAG.size
+        assert set(XYZ_TAG.iter_unpack(restored)) == set(XYZ_TAG.iter_unpack(tagged(expected)))
+        assert subprocess.run(decode, input=stream[:-1], capture_output=True).returncode
+
+    wide = tagged([(-2000, 0, 0, 1), (2000, 0, 0, 2)])
+    stream = subprocess.check_output([STREAM, 'encode', 'map-grid', '13', '2', '1'], input=wide)
+    assert subprocess.check_output(decode, input=stream) == wide
+    for offset, value in ((24, 0), (28, 2**32 - 1)):
+        invalid = bytearray(stream)
+        struct.pack_into('<I', invalid, offset, value)
+        assert subprocess.run(decode, input=invalid, capture_output=True).returncode
+
+
 def check_fused_replay():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -149,10 +183,19 @@ def check_fused_replay():
             assert math.isclose(float(row['fused_max_shift_m']), 0.02, abs_tol=1e-6)
         subprocess.run(command + ['--max-collision-fraction', '0.7'], check=True,
                        stdout=subprocess.DEVNULL)
+        measured = subprocess.check_output(command + ['--grid-mm', '13'], text=True)
+        rows = list(csv.DictReader(io.StringIO(measured)))
+        rounded = [row for row in rows if row['mode'] == 'map-grid']
+        assert len(rows) == 9 and len(rounded) == 3
+        for row in rounded:
+            assert row['grid_mm'] == '13' and int(row['source_shifted']) > 0
+            assert float(row['source_max_shift_m']) <= math.sqrt(3) * .013 / 2
+            assert row['fused_missing'] == row['fused_extra'] == '1'
 
 
 if __name__ == '__main__':
     check_stream()
     check_tolerance()
     check_morton()
+    check_grid()
     check_fused_replay()

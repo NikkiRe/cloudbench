@@ -1,5 +1,6 @@
 #include "cloudbench/cloudbench.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 using namespace cloudbench;
@@ -71,4 +72,16 @@ int main() {
     rejects([&] { (void)map.encode({invalid, stride}); });
     require(decode_map_update(map.encode({point, stride})).records == point);
     require(map.encode({point, stride}).empty());
+
+    MapUpdateEncoder grid(MapPacking::morton, 10);
+    Bytes near = point;
+    const auto one_mm = std::bit_cast<uint32_t>(0.001f);
+    for (unsigned i = 0; i < 4; ++i)
+        near[i] = one_mm >> (8 * i);
+    auto invalid_grid = near;
+    invalid_grid.insert(invalid_grid.end(), invalid.begin() + stride, invalid.end());
+    rejects([&] { (void)grid.encode({invalid_grid, stride}); });
+    // Rejected input must leave the center free for the next update.
+    require(decode_map_update(grid.encode({point, stride})).records == point);
+    require(decode_map_update(grid.encode({near, stride})).records == near);
 }
