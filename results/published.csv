@@ -1,0 +1,5 @@
+source,sequence,frame,codec,bpp_geometry,chamfer_reported,encode_ms,decode_ms
+Kuwabara et al. TR2026-023 Fig.4 Tables 2-3,KITTI 00,00,Draco,1.10,0.226,10,3
+Kuwabara et al. TR2026-023 Fig.4 Tables 2-3,KITTI 00,00,OctAttention,1.36,0.070,134,10600
+Kuwabara et al. TR2026-023 Fig.4,KITTI 00,25,Draco,1.98,0.128,,
+Kuwabara et al. TR2026-023 Fig.4,KITTI 00,25,OctAttention,2.44,0.036,,
