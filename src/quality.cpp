@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -14,6 +15,10 @@ Bytes read_bytes(const char *path) {
         throw std::runtime_error("cannot open XYZ file");
     std::array<uint8_t, 64 * 1024> buffer;
     Bytes data;
+    std::error_code size_error;
+    const auto size = std::filesystem::file_size(path, size_error);
+    if (!size_error && size <= data.max_size())
+        data.reserve(static_cast<size_t>(size));
     while (in) {
         in.read(reinterpret_cast<char *>(buffer.data()), buffer.size());
         data.insert(data.end(), buffer.begin(), buffer.begin() + in.gcount());

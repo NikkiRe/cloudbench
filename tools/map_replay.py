@@ -16,10 +16,28 @@ from map_quality import LIVOX_TAG, XYZ_TAG, compare, load_points
 
 
 HEADER = struct.Struct('<4sBBBBIIII')
+TCP_MSS = 1460
+PACKET_OVERHEAD = 40
 PROFILES = {'60k': (60_000,), '1M': (1_000_000,),
             'burst': (60_000, 60_000, 1_000_000, 1_000_000)}
 FUSED_FIELDS = ('reference', 'received', 'matched', 'missing', 'extra',
                 'shifted', 'matched_rmse_m', 'max_shift_m')
+
+
+def tcp_wire_bytes(size, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD, include_ack=True):
+    segments = (size + mss - 1) // mss
+    return size + packet_overhead * segments * (2 if include_ack else 1)
+
+
+def add_network_options(parser):
+    parser.add_argument('--mss', type=int, default=TCP_MSS, help='modeled TCP data bytes per segment')
+    parser.add_argument('--packet-overhead-bytes', type=int, default=PACKET_OVERHEAD,
+                        help='modeled non-payload bytes per data packet and ACK')
+
+
+def validate_network_options(parser, args):
+    if not 1 <= args.mss <= 65535 or not 0 <= args.packet_overhead_bytes <= 65535:
+        parser.error('mss must be in [1, 65535] and packet overhead in [0, 65535]')
 
 
 def reference_map(data, stride, batch):
@@ -34,7 +52,7 @@ def reference_map(data, stride, batch):
     return seen, counts
 
 
-def wire_sizes(wire, counts, mss=1460, tcp_header=40):
+def wire_sizes(wire, counts, mss=TCP_MSS, tcp_header=PACKET_OVERHEAD):
     offset = 0
     frames = []
     for _, new_points in counts:
@@ -45,7 +63,7 @@ def wire_sizes(wire, counts, mss=1460, tcp_header=40):
         if magic != b'CLD\x01' or width != 13 or original != new_points or kept != original:
             raise ValueError(f'frame at {offset} disagrees with the reference map')
         size = HEADER.size + payload
-        frames.append(size + tcp_header * math.ceil(size / mss))
+        frames.append(tcp_wire_bytes(size, mss, tcp_header, include_ack=False))
         offset += size
     if offset != len(wire):
         raise ValueError(f'expected {offset} wire bytes, got {len(wire)}')

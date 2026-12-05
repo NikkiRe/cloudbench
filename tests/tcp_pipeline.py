@@ -30,7 +30,7 @@ def send_over_tcp(wire, decoder):
                     [decoder, 'decode', 'map'], stdin=receiver, timeout=5)
 
 
-def run(converter, encoder, decoder, scorer):
+def run(converter, paced_replay, encoder, decoder, scorer):
     anchors = [((i % 8) * 0.04 + 0.001, (i // 8) * 0.05, 0.0, i % 2)
                for i in range(64)]
     new = [(1.0, 0.0, 0.0, 1), (*anchors[0][:3], 2)]
@@ -57,6 +57,30 @@ def run(converter, encoder, decoder, scorer):
         output = subprocess.check_output(
             [scorer, 'tagged', reference, received, '0.00434'], timeout=5, text=True)
         result = next(csv.DictReader(output.splitlines()))
+
+        paced = [sys.executable, paced_replay, encoder, decoder, capture, metadata,
+                 '--rate', '10000', '--align-range-mm', '8', '--scans-per-frame', '2',
+                 '--fused-reference', reference, '--cloudquality', scorer,
+                 '--max-collision-fraction', '0']
+        report = json.loads(subprocess.check_output([*paced, '--tolerance-m', '0.00434'], timeout=5))
+        assert report['observations'] == sum(map(len, scans))
+        assert report['map_points'] == len(expected)
+        assert report['quality']['matched'] == len(expected)
+        assert report['quality']['collision_fraction'] == 0
+        assert report['p95_from_first_point_ms'] > 0 and report['network_bytes'] > report['app_bytes']
+        bcc = json.loads(subprocess.check_output(
+            [*paced, '--grid-mm', '14', '--bcc', '--tolerance-m', '0.008',
+             '--mss', '1200', '--packet-overhead-bytes', '64'], timeout=5))
+        assert bcc['bcc'] and bcc['quality']['matched'] == len(expected)
+        assert bcc['quality']['received_duplicates'] == 0
+        assert bcc['network_bytes'] - bcc['app_bytes'] == 2 * 64 * bcc['frames']
+        rejected = subprocess.run(paced, capture_output=True, timeout=5, text=True)
+        assert rejected.returncode == 1 and 'collision_fraction' in rejected.stderr
+        assert json.loads(rejected.stdout)['quality']['missing'] > 0
+        overloaded = subprocess.run(
+            [*paced, '--rate', '1000000000', '--tolerance-m', '0.00434', '--require-channel-fit'],
+            capture_output=True, timeout=5, text=True)
+        assert overloaded.returncode == 1 and 'offered_network_mbps' in overloaded.stderr
 
     if any(int(result[key]) != len(expected) for key in ('reference', 'received', 'matched')):
         raise ValueError(f'TCP round-trip count mismatch: {result}')

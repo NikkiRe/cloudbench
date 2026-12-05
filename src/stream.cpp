@@ -8,10 +8,11 @@ using namespace cloudbench;
 int main(int argc, char **argv) try {
     if (argc < 3)
         throw std::invalid_argument("cloudstream encode CODEC STRIDE [BATCH] | "
-                                    "cloudstream encode map-grid STRIDE BATCH STEP_MM | "
+                                    "cloudstream encode map-grid|map-bcc STRIDE BATCH STEP_MM | "
                                     "cloudstream decode CODEC");
     const auto mode_name = std::string_view(argv[2]);
-    const bool grid = mode_name == "map-grid";
+    const bool bcc = mode_name == "map-bcc";
+    const bool grid = mode_name == "map-grid" || bcc;
     const bool morton = mode_name == "map-morton" || grid;
     const bool map = mode_name == "map" || morton;
     RawCodec raw;
@@ -34,8 +35,9 @@ int main(int argc, char **argv) try {
     const auto step = grid ? std::stoull(argv[5]) : 0;
     if (grid && (!step || step > std::numeric_limits<uint32_t>::max()))
         throw std::invalid_argument("invalid map grid step");
-    MapUpdateEncoder map_encoder(morton ? MapPacking::morton : MapPacking::millimeter,
-                                 uint32_t(step));
+    const auto packing = bcc ? MapPacking::morton_bcc :
+                         (morton ? MapPacking::morton : MapPacking::millimeter);
+    MapUpdateEncoder map_encoder(packing, uint32_t(step));
     unsigned stride = 12;
     size_t read_size = 24;
     if (encoding) {

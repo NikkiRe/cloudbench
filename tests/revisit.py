@@ -79,6 +79,8 @@ run([points(0.0, 0.004), points(0.002, -0.001)],
 run([points(-0.0, 0.0), points(0.0, 0.002)], points(0.0, 0.002))
 run([points(1e20), points(1e20)], points(1e20))
 run([points(0.0), points(0.002)], points(0.0, 0.002), radius=0)
+run([points(0.0), points(-0.0, 0.0), points(0.002, 0.0, 0.002, -0.0) + points(0.0, tag=2)],
+    points(0.0, 0.002) + points(0.0, tag=2), group=3, align=True)
 
 # These points have the same compact signature, shard and first probe slot.
 # A fingerprint collision must never identify the distant cell as this cell.
@@ -220,6 +222,10 @@ with tempfile.TemporaryDirectory() as work:
     # The first reference can match both targets. The later one can match
     # only the first target, so the evaluator must reassign the first pair.
     cases = [(points(0.0, -0.003), points(-0.001, 0.002) + points(0.0, tag=2), 0.003)]
+    # A saturated neighborhood stays unmatchable while later references can
+    # still match points outside its exhausted candidates.
+    cases.append((points(0, 0.01, 0.02, 0.03, 0.04, 0.05),
+                  points(0.005, 0.015, 0.048, 0.065), 0.02))
     cases += [(scans[i], scans[i + 1], 0.005) for i in range(len(scans) - 1)]
     cases += [(points(0, 0, tag=3), points(0, 0, 0, tag=3), 0),
               ([], points(0, 0), 0.01)]

@@ -28,12 +28,18 @@ uint32_t parse(std::string_view text) {
 
 int main(int argc, char **argv) try {
     bool align = false;
+    bool frame_events = false;
+    bool bcc = false;
     uint32_t alignment_range = 0;
     constexpr std::string_view range_option = "--align-range-mm=";
     while (argc > 4) {
         const std::string_view option(argv[argc - 1]);
         if (option == "--align" && !align) {
             align = true;
+        } else if (option == "--frame-events" && !frame_events) {
+            frame_events = true;
+        } else if (option == "--bcc" && !bcc) {
+            bcc = true;
         } else if (option.starts_with(range_option) && !alignment_range) {
             alignment_range = parse(option.substr(range_option.size()));
             if (!alignment_range)
@@ -46,11 +52,13 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--align] [--align-range-mm=MM]");
+            "[--align] [--align-range-mm=MM] [--frame-events] [--bcc]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
-    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || alignment_range, alignment_range);
+    const auto packing = bcc ? MapPacking::morton_bcc : MapPacking::morton;
+    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || alignment_range, alignment_range,
+                           packing);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;
     const auto flush_ms = argc == 6 ? parse(argv[5]) : 0;
     if (!scans_per_frame)
@@ -58,9 +66,12 @@ int main(int argc, char **argv) try {
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> deadline;
     uint32_t queued_scans = 0;
+    uint64_t observed = 0, first_observation = 0;
     const auto flush = [&] {
         auto frame = encoder.flush();
         if (!frame.empty()) {
+            if (frame_events)
+                std::cerr << "frame " << first_observation << ' ' << observed << '\n';
             std::cout.write(reinterpret_cast<const char *>(frame.data()), frame.size()).flush();
             if (!std::cout)
                 throw std::runtime_error("output error");
@@ -133,9 +144,14 @@ int main(int argc, char **argv) try {
         if (count * MapUpdateEncoder::record_size >
             RevisitEncoder::max_update_bytes - encoder.pending_bytes())
             flush();
+        const auto was_empty = encoder.pending_bytes() == 0;
         encoder.queue_scan({scan, stride});
-        if (flush_ms && !deadline && encoder.pending_bytes())
-            deadline = ready + std::chrono::milliseconds(flush_ms);
+        if (was_empty && encoder.pending_bytes()) {
+            first_observation = observed;
+            if (flush_ms)
+                deadline = ready + std::chrono::milliseconds(flush_ms);
+        }
+        observed += count;
         if (++queued_scans == scans_per_frame || (deadline && *deadline <= Clock::now()))
             flush();
     }

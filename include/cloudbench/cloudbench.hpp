@@ -62,12 +62,13 @@ class DedupCodec final : public Codec {
     Decoded decode(View) const override;
 };
 
-enum class MapPacking { millimeter, morton };
+enum class MapPacking { millimeter, morton, morton_bcc };
 
 // One encoder per ordered map stream. Positions must already share a frame.
 // Input is packed XYZ+tag (13 bytes) or packed Livox (19 bytes). Output is a
 // frame of new XYZ+tag records, or no bytes if the map has not changed.
 // With Morton packing, a nonzero grid_mm enables bounded-error map updates.
+// The body-centered variant requires a positive even grid edge in millimeters.
 class MapUpdateEncoder {
   public:
     static constexpr std::uint32_t record_size = 13;

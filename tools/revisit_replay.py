@@ -12,11 +12,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from map_quality import XYZ_TAG, compare, load_points
-from map_replay import FUSED_FIELDS, HEADER, run_file_codec
+from map_replay import (FUSED_FIELDS, HEADER, PACKET_OVERHEAD, TCP_MSS, add_network_options,
+                        run_file_codec, tcp_wire_bytes, validate_network_options)
 from revisit_input import scan_counts, write_scans
 
 
-def wire_metrics(path):
+def wire_metrics(path, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD):
     offset = points = network = frames = 0
     with path.open('rb') as wire:
         total = os.fstat(wire.fileno()).st_size
@@ -32,7 +33,7 @@ def wire_metrics(path):
                 raise ValueError(f'incomplete map update payload at {offset}')
             points += kept
             # IPv4/TCP data headers plus one modeled reverse ACK per segment.
-            network += size + 80 * ((size + 1459) // 1460)
+            network += tcp_wire_bytes(size, mss, packet_overhead)
             frames += 1
             offset += size
             wire.seek(offset)
@@ -45,6 +46,8 @@ def replay(args, framed, wire, restored, radius, grid, group):
         encode.append('--align')
     if args.align_range_mm and radius:
         encode.append(f'--align-range-mm={args.align_range_mm}')
+    if args.bcc:
+        encode.append('--bcc')
     decode = [args.cloudstream.resolve(), 'decode', 'map']
     timings = []
     peaks = []
@@ -93,13 +96,14 @@ def measure(args, counts, work, scorer, reference):
         header += ['tolerance_m', *FUSED_FIELDS, 'collision_fraction']
     if args.input_rate:
         header += ['input_rate', 'modeled_network_mbps']
+    header += ['bcc', 'mss', 'packet_overhead_bytes']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
     for radius, grid, group in product(args.radius_mm, args.grid_mm, args.scans_per_frame):
         encoded, decoded, send_rss, recv_rss = replay(args, framed, wire, restored,
                                                       radius, grid, group)
-        points, network, frames, app = wire_metrics(wire)
+        points, network, frames, app = wire_metrics(wire, args.mss, args.packet_overhead_bytes)
         if restored.stat().st_size != XYZ_TAG.size * points:
             raise ValueError('decoded map count disagrees with transmitted updates')
         bits = 8 * network / observed
@@ -130,6 +134,7 @@ def measure(args, counts, work, scorer, reference):
                 failed.append(f'radius {radius} mm: modeled bitrate {rate:.6g} Mbit/s exceeds '
                               f'{args.max_network_mbps:g} Mbit/s {setting}')
             row += [args.input_rate, rate]
+        row += [int(args.bcc), args.mss, args.packet_overhead_bytes]
         writer.writerow(row)
         sys.stdout.flush()
     return failed
@@ -145,6 +150,7 @@ def main():
     parser.add_argument('--radius-mm', type=int, nargs='+', default=[0])
     parser.add_argument('--grid-mm', type=int, nargs='+', default=[0],
                         help='one or more grid steps in mm')
+    parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
                         help='one or more counts of scans to group in a wire frame')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
@@ -163,9 +169,13 @@ def main():
                         help='fail above this modeled average bitrate; requires --input-rate')
     parser.add_argument('--max-rss-mib', type=float,
                         help='fail if either codec process exceeds this peak RSS in MiB')
+    add_network_options(parser)
     args = parser.parse_args()
+    validate_network_options(parser, args)
     if args.repeats <= 0 or any(not 0 <= grid <= 2**28 for grid in args.grid_mm):
         parser.error('repeats must be positive and grid-mm between 0 and 2^28')
+    if args.bcc and any(not grid or grid % 2 for grid in args.grid_mm):
+        parser.error('a body-centered grid requires a positive even grid edge')
     if any(not 1 <= group < 2**32 for group in args.scans_per_frame):
         parser.error('scans-per-frame must be a positive unsigned 32-bit integer')
     if any(not 0 <= radius < 2**32 for radius in args.radius_mm):

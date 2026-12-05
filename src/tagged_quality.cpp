@@ -5,6 +5,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace cloudbench {
@@ -136,46 +137,65 @@ void spatial_matches(const std::vector<TaggedPoint> &reference,
                      const std::vector<TaggedPoint> &received, double limit,
                      TaggedMapMetrics &result) {
     const TaggedIndex index(received);
-    struct Path {
-        Id stamp = unmatched;
-        Id parent = unmatched;
+    struct Visit {
+        Id reference;
+        Id owned;
     };
-    std::vector<Id> matches(reference.size(), unmatched), owners(received.size(), unmatched), queue;
-    std::vector<Path> paths(received.size());
+    std::vector<Id> owners(received.size(), unmatched);
+    std::vector<bool> saturated(received.size());
+    std::unordered_map<Id, size_t> parents;
+    std::vector<Visit> queue;
     std::vector<Candidate> candidates;
     for (size_t start = 0; start < reference.size(); ++start) {
         const auto root = static_cast<Id>(start);
-        queue.assign(1, root);
+        index.candidates(reference[root], limit, candidates);
+        if (candidates.empty())
+            continue;
+        const auto direct = std::find_if(candidates.begin(), candidates.end(), [&](const Candidate &c) {
+            return owners[c.second] == unmatched;
+        });
+        if (direct != candidates.end()) {
+            owners[direct->second] = root;
+            continue;
+        }
+
+        // Only a contested match needs an augmenting path. The path stores
+        // the old assignment for each owner it visits.
+        queue.assign(1, {root, unmatched});
+        parents.clear();
         Id free = unmatched;
         for (size_t step = 0; step < queue.size() && free == unmatched; ++step) {
-            const auto current = queue[step];
-            index.candidates(reference[current], limit, candidates);
+            if (step)
+                index.candidates(reference[queue[step].reference], limit, candidates);
             for (const auto &[distance, other] : candidates) {
-                if (paths[other].stamp == root)
+                if (saturated[other] || !parents.try_emplace(other, step).second)
                     continue;
-                paths[other] = {root, current};
                 if (owners[other] == unmatched) {
                     free = other;
                     break;
                 }
-                queue.push_back(owners[other]);
+                queue.push_back({owners[other], other});
             }
         }
-
-        // An augmenting path can move previous assignments to free a match.
+        if (free == unmatched) {
+            // Every reachable target is already owned within this component.
+            // A later augmenting path cannot pass through it to a free target.
+            for (const auto &entry : parents)
+                saturated[entry.first] = true;
+        }
         while (free != unmatched) {
-            const auto current = paths[free].parent;
-            owners[free] = current;
-            free = std::exchange(matches[current], free);
+            const auto &visit = queue[parents.at(free)];
+            owners[free] = visit.reference;
+            free = visit.owned;
         }
     }
 
     long double sum = 0;
-    for (size_t i = 0; i < reference.size(); ++i) {
-        if (matches[i] == unmatched)
+    for (size_t i = 0; i < received.size(); ++i) {
+        if (owners[i] == unmatched)
             continue;
         ++result.matched;
-        const auto distance = distance_squared(reference[i], received[matches[i]]);
+        const auto distance = distance_squared(reference[owners[i]], received[i]);
         result.shifted += distance > 0;
         sum += distance;
         result.max_shift_m = std::max(result.max_shift_m, distance);

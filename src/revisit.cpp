@@ -24,13 +24,10 @@ uint32_t read32(View row, size_t offset) {
     return bits;
 }
 
-size_t hash_words(const std::array<uint32_t, 4> &words) noexcept {
-    // Mix all four words before applying the hash table's bucket reduction.
-    uint64_t hash = 0x9e3779b97f4a7c15ULL;
-    for (auto word : words) {
-        hash ^= word;
-        hash = std::rotl(hash, 27) * 0x94d049bb133111ebULL;
-    }
+uint64_t spatial_hash(uint32_t x, uint32_t y, uint32_t z, uint8_t tag) noexcept {
+    uint64_t hash = x * 0x9e3779b185ebca87ULL ^ y * 0xc2b2ae3d27d4eb4fULL ^
+                    z * 0x165667b19e3779f9ULL ^ tag * 0x85ebca779e3779b1ULL;
+    hash = (hash ^ (hash >> 29)) * 0x94d049bb133111ebULL;
     return hash ^ (hash >> 32);
 }
 
@@ -57,7 +54,11 @@ double residual_squared(const Offset &observed, const Offset &shift) {
 
 RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
                                uint32_t alignment_range_mm)
-    : encoder(MapPacking::morton, grid_mm), radius(radius_mm / 1000.0),
+    : RevisitEncoder(radius_mm, grid_mm, align_scans, alignment_range_mm, MapPacking::morton) {}
+
+RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
+                               uint32_t alignment_range_mm, MapPacking packing)
+    : encoder(packing, grid_mm), radius(radius_mm / 1000.0),
       alignment_range(alignment_range_mm ? alignment_range_mm / 1000.0 : radius),
       cell_width(2 * alignment_range), align_scans(align_scans) {
     if (align_scans && !radius)
@@ -67,12 +68,7 @@ RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_
 }
 
 uint64_t RevisitEncoder::cell_hash(const Cell &cell) noexcept {
-    uint64_t hash = uint32_t(cell.xyz[0]) * 0x9e3779b185ebca87ULL ^
-                    uint32_t(cell.xyz[1]) * 0xc2b2ae3d27d4eb4fULL ^
-                    uint32_t(cell.xyz[2]) * 0x165667b19e3779f9ULL ^
-                    cell.tag * 0x85ebca779e3779b1ULL;
-    hash = (hash ^ (hash >> 29)) * 0x94d049bb133111ebULL;
-    return hash ^ (hash >> 32);
+    return spatial_hash(uint32_t(cell.xyz[0]), uint32_t(cell.xyz[1]), uint32_t(cell.xyz[2]), cell.tag);
 }
 
 size_t RevisitEncoder::shard_for(uint64_t hash) noexcept {
@@ -177,8 +173,9 @@ void RevisitEncoder::queue_scan(Block scan) {
     };
     std::vector<Observation> points;
     points.reserve(count);
-    std::vector<Id> scan_slots(std::bit_ceil(count + count / 2), no_entry);
-    const auto scan_mask = scan_slots.size() - 1;
+    std::vector<Id> scan_slots;
+    const auto scan_capacity = std::bit_ceil(count + count / 2);
+    const auto scan_mask = scan_capacity - 1;
     // Keep two bits per entry for this scan's claim, stamped with its epoch.
     scan_epoch += claim_mask + 1;
     if (scan_epoch == 0) {
@@ -191,8 +188,8 @@ void RevisitEncoder::queue_scan(Block scan) {
     for (size_t offset = 0; offset < scan.records.size(); offset += scan.stride) {
         View row = scan.records.subspan(offset, scan.stride);
         Position xyz;
-        std::array<uint32_t, 4> key;
-        key[3] = row[tag_offset];
+        std::array<uint32_t, 3> key;
+        const auto tag = row[tag_offset];
         for (size_t axis = 0; axis < 3; ++axis) {
             const auto bits = read32(row, axis * 4);
             xyz[axis] = std::bit_cast<float>(bits);
@@ -200,31 +197,44 @@ void RevisitEncoder::queue_scan(Block scan) {
                 throw std::invalid_argument("nonfinite XYZ in registered scan");
             key[axis] = xyz[axis] == 0 ? 0 : bits;
         }
-        auto index = hash_words(key) & scan_mask;
-        while (scan_slots[index] != no_entry) {
-            const auto &prior = points[scan_slots[index]];
-            if (prior.xyz == xyz && scan.records[prior.offset + tag_offset] == row[tag_offset])
-                break;
-            index = (index + 1) & scan_mask;
-        }
-        if (scan_slots[index] != no_entry)
-            continue;
-        scan_slots[index] = static_cast<Id>(points.size());
-        const auto cell = cell_for(xyz, row[tag_offset]);
-        points.push_back({xyz, cell, static_cast<uint32_t>(offset)});
+        const auto cell = cell_for(xyz, tag);
+        Observation point{xyz, cell, static_cast<uint32_t>(offset)};
         const auto *bucket = cell ? find_cell(*cell) : nullptr;
         if (bucket) {
-            points.back().primary_count = static_cast<uint8_t>(bucket->count());
+            point.primary_count = static_cast<uint8_t>(bucket->count());
             for (auto id = bucket->head; id != no_entry; id = installed[id].next) {
                 if (installed[id].xyz == xyz) {
-                    installed[id].claim = scan_epoch | exact_claim;
-                    points.back().candidate = id;
-                    points.back().exact = true;
+                    point.candidate = id;
+                    point.exact = true;
                     break;
                 }
             }
         }
+        if (point.exact) {
+            // The installed point's claim also deduplicates exact repeats
+            // within this scan. Keep the first occurrence for alignment.
+            auto &claim = installed[point.candidate].claim;
+            if (claim == (scan_epoch | exact_claim))
+                continue;
+            claim = scan_epoch | exact_claim;
+        } else {
+            if (scan_slots.empty())
+                scan_slots.assign(scan_capacity, no_entry);
+            auto index = static_cast<size_t>(spatial_hash(key[0], key[1], key[2], tag)) & scan_mask;
+            while (scan_slots[index] != no_entry) {
+                const auto &prior = points[scan_slots[index]];
+                if (prior.xyz == xyz && scan.records[prior.offset + tag_offset] == tag)
+                    break;
+                index = (index + 1) & scan_mask;
+            }
+            if (scan_slots[index] != no_entry)
+                continue;
+            scan_slots[index] = static_cast<Id>(points.size());
+        }
+        points.push_back(point);
     }
+    if (scan_slots.empty())
+        return;
 
     const double squared_radius = radius * radius;
     const auto visit = [&](const Observation &point, double reach, const Offset *correction,

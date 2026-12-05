@@ -15,11 +15,47 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from map_quality import LIVOX_TAG, XYZ_TAG, compare
-from map_replay import HEADER, wait_with_peak_rss
+from map_replay import (HEADER, PACKET_OVERHEAD, TCP_MSS, add_network_options,
+                        tcp_wire_bytes, validate_network_options, wait_with_peak_rss)
 
 
 CHANNEL_BPS = 2_000_000
-MAX_BURST_SECONDS = 1500 * 8 / CHANNEL_BPS
+
+
+class TcpPacer:
+    def __init__(self, channel_bps=CHANNEL_BPS, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD):
+        self.channel_bps = channel_bps
+        self.mss = mss
+        self.packet_overhead = packet_overhead
+        self.burst_seconds = (mss + packet_overhead) * 8 / channel_bps
+        self.departure = time.monotonic()
+
+    def send(self, connection, frame, include_ack):
+        network = tcp_wire_bytes(len(frame), self.mss, self.packet_overhead, include_ack)
+        # Credit at most one segment after a scheduling delay or idle time.
+        now = time.monotonic()
+        self.departure = max(self.departure, now - self.burst_seconds)
+        self.departure += 8 * network / self.channel_bps
+        if self.departure > now:
+            time.sleep(self.departure - now)
+        connection.sendall(frame)
+        return network
+
+
+def read_map_frame(source):
+    header = source.read(HEADER.size)
+    if not header:
+        return None
+    if len(header) != HEADER.size:
+        raise ValueError('short tagged map frame header')
+    magic, _, _, _, _, stride, original, kept, size = HEADER.unpack(header)
+    if (magic != b'CLD\x01' or stride != XYZ_TAG.size or original != kept or
+            not 1 <= kept <= (64 << 20) // XYZ_TAG.size or not 1 <= size <= (128 << 20)):
+        raise ValueError('invalid tagged map frame header')
+    payload = source.read(size)
+    if len(payload) != size:
+        raise ValueError('short tagged map frame payload')
+    return header + payload, kept
 
 
 def load_tracks(source, stride, count, separation_mm=0):
@@ -72,8 +108,12 @@ def synthetic_tracks(count, separation_mm):
 
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
            grid_mm, *, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
-           flush_ms=0, align_range_mm=None, shift_mm=1):
-    chunk = math.ceil(8192 / novel) * novel
+           flush_ms=0, align_range_mm=None, shift_mm=1, peak_novel=None,
+           cycle_seconds=15, peak_seconds=2, bcc=False, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD):
+    bcc = bcc or mode == 'map-bcc'
+    peak_novel = novel if peak_novel is None else peak_novel
+    maximum_novel = max(novel, peak_novel)
+    chunk = math.ceil(8192 / maximum_novel) * maximum_novel
     match_range = align_range_mm or radius_mm
     separation = 2 * match_range + 2 if match_range else 0
     if observations is None:
@@ -91,11 +131,12 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
     regions_y = max(1, min(48, (8_191_999 - max_y) // step_y + 1))
     if any(max(abs(c) for c in point[:3]) >= 8_192_000 for point in millimeters):
         raise ValueError('seed points exceed the exact millimeter range of the generated track')
-    repeated = [b''.join(XYZ_TAG.pack(*point) for point in positions[:batch - novel])]
+    repeat_positions = positions[:batch - min(novel, peak_novel)]
+    repeated = [b''.join(XYZ_TAG.pack(*point) for point in repeat_positions)]
     if radius_mm and shift_mm:
         repeated = [b''.join(XYZ_TAG.pack(x + dx / 1000, y + dy / 1000,
                                          z + dz / 1000, tag)
-                             for x, y, z, tag in positions[:batch - novel])
+                             for x, y, z, tag in repeat_positions)
                     for dx, dy, dz in product((-shift_mm, shift_mm), repeat=3)]
     first = b''.join(XYZ_TAG.pack(*point) for point in positions[:batch])
     input_scans = queue.Queue()
@@ -110,32 +151,45 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
              'max_input_lateness_ms': 0.0, 'max_undelivered_batches': 0,
              'offline_verification_s': 0.0}
     ready_lags, full_lags = [], []
+    lags_by_rate = {}
+
+    def new_region_points(cursor, count):
+        points = bytearray()
+        while count:
+            region, offset = divmod(cursor, chunk)
+            layer, row = divmod(region // 16, regions_y)
+            dx = step_x * (1 + region % 16)
+            dy = step_y * row
+            dz = step_z * layer
+            if max(abs(min_x + dx), abs(max_x + dx), abs(min_y + dy), abs(max_y + dy),
+                   abs(min_z + dz), abs(max_z + dz)) >= 8_192_000:
+                raise ValueError('generated track exceeds its exact millimeter range')
+            take = min(count, chunk - offset)
+            points.extend(b''.join(
+                XYZ_TAG.pack((x + dx) / 1000, (y + dy) / 1000, (z + dz) / 1000, tag)
+                for x, y, z, tag in seed[offset:offset + take]))
+            cursor += take
+            count -= take
+        return points
 
     def produce(encoder):
         arrival = 0.0
         index = 0
+        novel_cursor = 0
         with encoder.stdin:
             while arrival < seconds:
-                # The last two seconds of every 15-second interval are paced
-                # at the peak rate; the rest run at the lower rate.
-                rate = fixed_rate or (1_000_000 if arrival % 15 >= 13 else 60_000)
+                # The peak occupies the last part of each cycle.
+                peak_phase = arrival % cycle_seconds >= cycle_seconds - peak_seconds
+                rate = fixed_rate or (1_000_000 if peak_phase else 60_000)
                 first_observation = start + arrival
                 arrival += batch / rate
                 if index == 0:
                     payload = new_points = first
                 else:
-                    region, part = divmod(index - 1, chunk // novel)
-                    layer, row = divmod(region // 16, regions_y)
-                    dx = step_x * (1 + region % 16)
-                    dy = step_y * row
-                    dz = step_z * layer
-                    if max(abs(min_x + dx), abs(max_x + dx), abs(min_y + dy),
-                           abs(max_y + dy), abs(min_z + dz), abs(max_z + dz)) >= 8_192_000:
-                        raise ValueError('generated track exceeds its exact millimeter range')
-                    new_points = b''.join(
-                        XYZ_TAG.pack((x + dx) / 1000, (y + dy) / 1000, (z + dz) / 1000, tag)
-                        for x, y, z, tag in seed[part * novel:(part + 1) * novel])
-                    payload = repeated[index % len(repeated)] + new_points
+                    added = peak_novel if rate == 1_000_000 else novel
+                    new_points = new_region_points(novel_cursor, added)
+                    novel_cursor += added
+                    payload = repeated[index % len(repeated)][:XYZ_TAG.size * (batch - added)] + new_points
                 deadline = start + arrival
                 time.sleep(max(0.0, deadline - time.monotonic()))
                 late = (time.monotonic() - deadline) * 1000
@@ -145,7 +199,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 stats['last_ready_s'] = arrival
                 backlog = stats['batches'] - stats['delivered_batches']
                 stats['max_undelivered_batches'] = max(stats['max_undelivered_batches'], backlog)
-                input_scans.put((first_observation, deadline, new_points))
+                input_scans.put((first_observation, deadline, new_points, rate))
                 if revisit:
                     encoder.stdin.write(batch.to_bytes(4, 'little'))
                 encoder.stdin.write(payload)
@@ -165,7 +219,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
         if not scans or size != records * XYZ_TAG.size:
             raise ValueError('frame does not contain whole expected scan updates')
         stats['queued_frames'] += 1
-        expected.put((scans[0][0], scans[-1][1], b''.join(scan[2] for scan in scans), len(scans)))
+        expected.put((scans[-1][1], b''.join(scan[2] for scan in scans),
+                      [(scan[0], scan[3]) for scan in scans]))
 
     def verify(decoder):
         with ExitStack() as files:
@@ -183,7 +238,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                     if decoder.stdout.read(1):
                         raise ValueError('extra point data after last batch')
                     break
-                first_observation, ready, rows, scans = item
+                ready, rows, scan_starts = item
                 actual = decoder.stdout.read(len(rows))
                 if len(actual) != len(rows):
                     raise ValueError(f'short tagged map output at frame {stats["received_frames"]}')
@@ -196,15 +251,18 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                     raise ValueError(f'wrong tagged map output after {stats["received_frames"]} frames')
                 now = time.monotonic()
                 ready_lags.append(max(0, now - ready) * 1000)
-                full_lags.append((now - first_observation) * 1000)
+                full_lags.append((now - scan_starts[0][0]) * 1000)
+                for first, rate in scan_starts:
+                    lags_by_rate.setdefault(rate, []).append((now - first) * 1000)
                 stats['received_frames'] += 1
-                stats['delivered_batches'] += scans
+                stats['delivered_batches'] += len(scan_starts)
                 stats['map_points'] += len(rows) // XYZ_TAG.size
                 stats['last_delivery_s'] = now - start
 
             if grid_mm:
                 begin = time.monotonic()
-                bound = math.nextafter(math.sqrt(3) * grid_mm / 2000, math.inf)
+                cell_bound = math.sqrt(5) / 4000 if bcc else math.sqrt(3) / 2000
+                bound = math.nextafter(cell_bound * grid_mm, math.inf)
                 if scorer:
                     reference.flush()
                     restored.flush()
@@ -250,6 +308,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                     encode.append('--align')
                 if align_range_mm:
                     encode.append(f'--align-range-mm={align_range_mm}')
+                if bcc:
+                    encode.append('--bcc')
             with incoming, subprocess.Popen([stream, 'decode', 'map'], stdin=incoming,
                                              stdout=subprocess.PIPE) as decoder, subprocess.Popen(
                          encode, stdin=subprocess.PIPE,
@@ -257,30 +317,12 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 source = pool.submit(produce, encoder)
                 receiver = pool.submit(verify, decoder)
                 next_report = start + 60
-                departure = start
+                pacer = TcpPacer(mss=mss, packet_overhead=packet_overhead)
                 try:
-                    while prefix := encoder.stdout.read(HEADER.size):
-                        records, payload_size = HEADER.unpack(prefix)[-2:]
-                        payload = encoder.stdout.read(payload_size)
-                        if len(payload) != payload_size:
-                            raise ValueError('short frame')
+                    while (update := read_map_frame(encoder.stdout)) is not None:
+                        frame, records = update
                         expect_frame(records)
-                        length = len(payload) + HEADER.size
-                        segments = math.ceil(length / 1460)
-                        network = length + 40 * segments
-                        if revisit:
-                            # Budget one reverse ACK per modeled segment so
-                            # the test counts traffic in both directions.
-                            network += 40 * segments
-                        # Credit at most one segment across sleeps. Scheduling
-                        # delays won't be added to every frame during overload.
-                        now = time.monotonic()
-                        departure = max(departure, now - MAX_BURST_SECONDS)
-                        departure += 8 * network / CHANNEL_BPS
-                        if departure > now:
-                            time.sleep(departure - now)
-                        outgoing.sendall(prefix + payload)
-                        stats['network_bytes'] += network
+                        stats['network_bytes'] += pacer.send(outgoing, frame, include_ack=revisit)
                         now = time.monotonic()
                         if now >= next_report:
                             print(json.dumps({'elapsed_s': int(now-start), **stats}), flush=True)
@@ -307,11 +349,18 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
     stats['p95_after_batch_ready_ms'] = sorted(ready_lags)[index]
     stats['max_after_batch_ready_ms'] = max(ready_lags)
     stats['p95_from_first_point_ms'] = sorted(full_lags)[index]
+    stats['latency_by_rate'] = {rate: {'scans': len(lags), 'p95_from_first_point_ms':
+                                    sorted(lags)[math.ceil(0.95 * len(lags)) - 1]}
+                                for rate, lags in sorted(lags_by_rate.items())}
     stats['drain_ms'] = 1000 * max(0, stats['last_delivery_s'] - stats['last_ready_s'])
     stats['network_bits_per_observation'] = 8 * stats['network_bytes'] / stats['observed']
     print(json.dumps({'elapsed_s': time.monotonic() - start, 'mode': mode,
-                      'new_points_per_batch': novel, 'fixed_input_rate': fixed_rate,
-                      'grid_mm': grid_mm, 'radius_mm': radius_mm, 'scans_per_frame': group,
+                      'new_points_per_batch': novel, 'peak_new_points_per_batch': peak_novel,
+                      'fixed_input_rate': fixed_rate,
+                      'mss': mss, 'packet_overhead_bytes': packet_overhead,
+                      'cycle_seconds': None if fixed_rate else cycle_seconds,
+                      'peak_seconds': None if fixed_rate else peak_seconds,
+                      'grid_mm': grid_mm, 'bcc': bcc, 'radius_mm': radius_mm, 'scans_per_frame': group,
                       'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
                       'shift_mm': shift_mm if revisit else None,
                       'synthetic_input': observations is None, 'flush_ms': flush_ms, **stats},
@@ -324,9 +373,10 @@ def main():
     parser.add_argument('observations', type=Path, nargs='?',
                         help='packed source capture, defaults to a built-in synthetic surface')
     parser.add_argument('--seconds', type=float, required=True)
-    parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid', 'revisit'),
+    parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid', 'map-bcc', 'revisit'),
                         default='map-morton')
-    parser.add_argument('--grid-mm', type=int, help='explicit rounding step for map-grid or revisit')
+    parser.add_argument('--grid-mm', type=int, help='grid edge in millimeters')
+    parser.add_argument('--bcc', action='store_true', help='use a body-centered grid in revisit mode')
     parser.add_argument('--cloudrevisit', type=Path, help='sender executable for revisit')
     parser.add_argument('--radius-mm', type=int, help='match radius for jittered scans')
     parser.add_argument('--scans-per-frame', type=int, default=1)
@@ -341,9 +391,17 @@ def main():
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
     parser.add_argument('--batch', type=int, default=8192)
     parser.add_argument('--new-points', type=int, help='new points per batch after the first')
+    parser.add_argument('--peak-new-points', type=int,
+                        help='new points per batch during the periodic 1M/s bursts')
+    parser.add_argument('--cycle-seconds', type=float, default=15,
+                        help='duration of one low/peak rate cycle')
+    parser.add_argument('--peak-seconds', type=float, default=2,
+                        help='duration of the peak rate at the end of each cycle')
     parser.add_argument('--rate', type=int, choices=(60_000, 1_000_000),
                         help='fixed rate instead of periodic bursts')
+    add_network_options(parser)
     args = parser.parse_args()
+    validate_network_options(parser, args)
     if not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error('seconds must be positive and finite')
     if not 32 <= args.batch <= (64 << 20) // XYZ_TAG.size:
@@ -351,12 +409,20 @@ def main():
     novel = args.batch // 32 if args.new_points is None else args.new_points
     if not 1 <= novel <= args.batch:
         parser.error('new-points must be between 1 and batch')
+    if args.peak_new_points is not None and (args.rate or not 1 <= args.peak_new_points <= args.batch):
+        parser.error('peak-new-points must be between 1 and batch and requires periodic bursts')
+    if not math.isfinite(args.cycle_seconds) or not 0 < args.peak_seconds < args.cycle_seconds:
+        parser.error('peak duration must be positive and shorter than one finite cycle')
     if args.grid_mm is not None and not 1 <= args.grid_mm <= 2**28:
         parser.error('grid-mm must be between 1 and 2^28')
-    if args.mode == 'map-grid' and args.grid_mm is None:
-        parser.error('map-grid requires grid-mm')
-    if args.grid_mm is not None and args.mode not in ('map-grid', 'revisit'):
-        parser.error('grid-mm requires map-grid or revisit mode')
+    if args.mode in ('map-grid', 'map-bcc') and args.grid_mm is None:
+        parser.error('map-grid and map-bcc require grid-mm')
+    if args.grid_mm is not None and args.mode not in ('map-grid', 'map-bcc', 'revisit'):
+        parser.error('grid-mm requires map-grid, map-bcc or revisit mode')
+    if args.bcc and args.mode != 'revisit':
+        parser.error('--bcc requires revisit mode')
+    if (args.bcc or args.mode == 'map-bcc') and (not args.grid_mm or args.grid_mm % 2):
+        parser.error('a body-centered grid requires a positive even grid edge')
     if args.mode == 'revisit':
         if not args.cloudrevisit or args.radius_mm is None or not 2 <= args.radius_mm <= 400:
             parser.error('revisit needs cloudrevisit and radius-mm between 2 and 400 for the jitter fixture')
@@ -381,7 +447,9 @@ def main():
            radius_mm=args.radius_mm, group=args.scans_per_frame, align=args.align,
            scorer=args.cloudquality.resolve() if args.cloudquality else None,
            flush_ms=args.flush_ms, align_range_mm=args.align_range_mm,
-           shift_mm=1 if args.shift_mm is None else args.shift_mm)
+           shift_mm=1 if args.shift_mm is None else args.shift_mm, peak_novel=args.peak_new_points,
+           cycle_seconds=args.cycle_seconds, peak_seconds=args.peak_seconds, bcc=args.bcc,
+           mss=args.mss, packet_overhead=args.packet_overhead_bytes)
 
 
 if __name__ == '__main__':

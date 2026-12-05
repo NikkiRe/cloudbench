@@ -239,6 +239,44 @@ def check_fused_replay():
                 assert row['fused_missing'] == row['fused_extra'] == '1'
 
 
+def check_bcc():
+    first = (0.006, 0.006, 0.006, 7)
+    neighbor = (0.008, 0.008, 0.008, 7)
+    center = (0.007, 0.007, 0.007, 7)
+    negative = (-0.006, -0.006, -0.006, 8)
+    negative_center = (-0.007, -0.007, -0.007, 8)
+    zero = (0.0, 0.0, 0.0, 9)
+    points = [first, neighbor, center, center, negative, zero, first]
+    decode = [STREAM, 'decode', 'map']
+    for batch in (1, 2, len(points)):
+        encode = [STREAM, 'encode', 'map-bcc', '13', str(batch), '14']
+        wire = subprocess.check_output(encode, input=tagged(points))
+        assert wire[4] == 8
+        restored = subprocess.check_output(decode, input=wire)
+        expected = tagged([first, neighbor, center, negative_center, zero])
+        assert len(restored) == len(expected)
+        assert set(XYZ_TAG.iter_unpack(restored)) == set(XYZ_TAG.iter_unpack(expected))
+        assert subprocess.run(decode, input=wire[:-1], capture_output=True).returncode
+
+    # This span cannot fit the shifted Morton keys. The exact lane still
+    # carries the rounded records of the same two sublattices.
+    far = [(-30000, -30000, -30000, 2), (30000, 30000, 30000, 3)]
+    wire = subprocess.check_output(encode, input=tagged(far))
+    restored = list(XYZ_TAG.iter_unpack(subprocess.check_output(decode, input=wire)))
+    assert len(restored) == 2
+    for original, rounded in zip(far, restored):
+        assert original[3] == rounded[3] and math.dist(original[:3], rounded[:3]) <= 0.008
+    assert subprocess.run([*encode[:-1], '13'], input=tagged(far), capture_output=True).returncode
+
+    large = [(0.028 * i + 0.006, -0.006, -0.006, i & 0xff) for i in range(2200)]
+    wire = subprocess.check_output([*encode[:4], '2200', '14'], input=tagged(large))
+    assert wire[4] == 8
+    restored = sorted(XYZ_TAG.iter_unpack(subprocess.check_output(decode, input=wire)))
+    assert len(restored) == len(large)
+    for original, rounded in zip(large, restored):
+        assert original[3] == rounded[3] and math.dist(original[:3], rounded[:3]) <= 0.008
+
+
 if __name__ == '__main__':
     check_stream()
     check_tolerance()
@@ -246,3 +284,4 @@ if __name__ == '__main__':
     check_grid()
     check_grid_representative_growth()
     check_fused_replay()
+    check_bcc()
