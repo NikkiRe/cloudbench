@@ -130,6 +130,14 @@ run([anchors, split_shift], anchors + split_shift, align_range=8)
 assert subprocess.run([revisit, '13', '3', '0', '--align-range-mm=2'],
                       capture_output=True).returncode
 
+# The upper cell is crowded but lies outside the corrected residual
+# neighborhood of the point in the lower cell.
+dense_neighbor = points(*(0.028 + i * 0.00001 for i in range(40)))
+lower = points(0.014)
+prior = anchors + dense_neighbor + lower
+shifted_anchors = [(x + 0.005, y, z, tag) for x, y, z, tag in anchors]
+run([prior, shifted_anchors + points(0.019)], prior, align_range=8)
+
 if os.name == 'posix':
     # A slow partial scan must not hold an earlier complete scan in memory
     # beyond the flush deadline. After the rest arrives both frames decode.

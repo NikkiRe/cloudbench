@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from map_quality import LIVOX_TAG, XYZ_TAG, compare
-from map_replay import HEADER
+from map_replay import HEADER, wait_with_peak_rss
 
 
 CHANNEL_BPS = 2_000_000
@@ -56,13 +56,30 @@ def load_tracks(source, stride, count, separation_mm=0):
     return list(distinct.values()), list(distinct)
 
 
+def synthetic_tracks(count, separation_mm):
+    side = math.isqrt(count - 1) + 1
+    step = max(20, separation_mm + 8)
+    points = []
+    for i in range(count):
+        y, x = divmod(i, side)
+        # A stepped surface with small offsets and several tags. X/Y spacing
+        # keeps distinct fixture points outside the repeat-matching range.
+        points.append((x * step + (i * 13) % 7, y * step + (i * 11) % 7,
+                       (x // 12 + y // 15) * 17 + (i * 5) % 7, (i // 31) % 4))
+    packed = [(x / 1000, y / 1000, z / 1000, tag) for x, y, z, tag in points]
+    return packed, points
+
+
 def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
            grid_mm, *, revisit=None, radius_mm=None, group=1, align=False, scorer=None,
            flush_ms=0, align_range_mm=None, shift_mm=1):
     chunk = math.ceil(8192 / novel) * novel
     match_range = align_range_mm or radius_mm
-    positions, millimeters = load_tracks(observations, stride, batch + chunk,
-                                         2 * match_range + 2 if match_range else 0)
+    separation = 2 * match_range + 2 if match_range else 0
+    if observations is None:
+        positions, millimeters = synthetic_tracks(batch + chunk, separation)
+    else:
+        positions, millimeters = load_tracks(observations, stride, batch + chunk, separation)
     seed = millimeters[batch:]
     x, y, z = zip(*(point[:3] for point in millimeters))
     min_x, max_x = min(x), max(x)
@@ -89,7 +106,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
              'observed': 0,
              'map_points': 0, 'network_bytes': 0, 'last_ready_s': 0.0,
              'last_delivery_s': 0.0,
-             'peak_sender_rss_kib': 0, 'peak_receiver_rss_kib': 0,
+             'peak_sender_rss_kib': None, 'peak_receiver_rss_kib': None,
              'max_input_lateness_ms': 0.0, 'max_undelivered_batches': 0,
              'offline_verification_s': 0.0}
     ready_lags, full_lags = [], []
@@ -215,14 +232,6 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                         raise ValueError(f'rounded frame {index} exceeds its error bound')
                 stats['offline_verification_s'] = time.monotonic() - begin
 
-    def sample_rss(encoder, decoder):
-        output = subprocess.check_output(['ps', '-o', 'pid=,rss=', '-p',
-                                          f'{encoder.pid},{decoder.pid}'], text=True)
-        memory = dict(tuple(map(int, row.split())) for row in output.splitlines())
-        for key, pid in [('peak_sender_rss_kib', encoder.pid),
-                         ('peak_receiver_rss_kib', decoder.pid)]:
-            stats[key] = max(stats[key], memory.get(pid, 0))
-
     with socket.socket() as listener:
         listener.settimeout(frame_timeout)
         listener.bind(('127.0.0.1', 0))
@@ -245,7 +254,6 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                          stdout=subprocess.PIPE) as encoder, ThreadPoolExecutor(2) as pool:
                 source = pool.submit(produce, encoder)
                 receiver = pool.submit(verify, decoder)
-                next_sample = start + 2
                 next_report = start + 60
                 departure = start
                 try:
@@ -272,9 +280,6 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                         outgoing.sendall(prefix + payload)
                         stats['network_bytes'] += network
                         now = time.monotonic()
-                        if now >= next_sample:
-                            sample_rss(encoder, decoder)
-                            next_sample = now + 5
                         if now >= next_report:
                             print(json.dumps({'elapsed_s': int(now-start), **stats}), flush=True)
                             next_report = now + 60
@@ -286,7 +291,10 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                         raise ValueError('undelivered input scans at end of stream')
                     expected.put(None)
                     receiver.result(timeout=None if grid_mm else 12)
-                    assert encoder.wait(timeout=12) == decoder.wait(timeout=12) == 0
+                    for role, process in (('sender', encoder), ('receiver', decoder)):
+                        stats[f'peak_{role}_rss_kib'] = wait_with_peak_rss(process, timeout=12)
+                        if process.returncode:
+                            raise subprocess.CalledProcessError(process.returncode, process.args)
                 finally:
                     for process in (encoder, decoder):
                         if process.poll() is None:
@@ -304,13 +312,15 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                       'grid_mm': grid_mm, 'radius_mm': radius_mm, 'scans_per_frame': group,
                       'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
                       'shift_mm': shift_mm if revisit else None,
-                      'flush_ms': flush_ms, **stats}, indent=2), flush=True)
+                      'synthetic_input': observations is None, 'flush_ms': flush_ms, **stats},
+                     indent=2), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('cloudstream', type=Path)
-    parser.add_argument('observations', type=Path)
+    parser.add_argument('observations', type=Path, nargs='?',
+                        help='packed source capture, defaults to a built-in synthetic surface')
     parser.add_argument('--seconds', type=float, required=True)
     parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid', 'revisit'),
                         default='map-morton')

@@ -62,6 +62,26 @@ def simulate(counts, frames, rates, channel):
     return 8 * sum(frames) / arrival / 1e6, peak_wait * 1000, max(departure - arrival, 0) * 1000
 
 
+def wait_with_peak_rss(process, timeout=None):
+    """Reap one POSIX child and return its peak resident memory in KiB."""
+    if not hasattr(os, 'wait4') or not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
+        process.wait(timeout=timeout)
+        return None
+
+    deadline = None if timeout is None else time.monotonic() + timeout
+    flags = 0 if deadline is None else os.WNOHANG
+    while True:
+        pid, status, usage = os.wait4(process.pid, flags)
+        if pid:
+            process.returncode = os.waitstatus_to_exitcode(status)
+            # macOS returns bytes and Linux returns KiB.
+            return usage.ru_maxrss // 1024 if sys.platform == 'darwin' else usage.ru_maxrss
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(0.01, remaining))
+
+
 def run_codec(command, data, measure_rss):
     if not measure_rss:
         start = time.perf_counter()
@@ -75,15 +95,12 @@ def run_codec(command, data, measure_rss):
         source.seek(0)
         start = time.perf_counter()
         with subprocess.Popen(command, stdin=source, stdout=target) as process:
-            _, status, usage = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
+            peak_kib = wait_with_peak_rss(process)
         seconds = time.perf_counter() - start
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
         target.seek(0)
-        # macOS returns bytes and Linux returns KiB.
-        units_per_mib = 2**20 if sys.platform == 'darwin' else 2**10
-        return target.read(), seconds, usage.ru_maxrss / units_per_mib
+        return target.read(), seconds, None if peak_kib is None else peak_kib / 1024
 
 
 def replay(executable, mode, data, stride, batch, repeats, grid_mm=None,

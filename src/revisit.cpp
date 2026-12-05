@@ -227,12 +227,24 @@ void RevisitEncoder::queue_scan(Block scan) {
     }
 
     const double squared_radius = radius * radius;
-    const auto visit = [&](const Observation &point, double reach, auto use_candidate) {
+    const auto visit = [&](const Observation &point, double reach, const Offset *correction,
+                           double residual_radius, auto use_candidate) {
         const auto limit = reach * reach;
         std::array<int32_t, 3> lower, upper;
         for (size_t axis = 0; axis < 3; ++axis) {
-            lower[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] - reach) / cell_width));
-            upper[axis] = static_cast<int32_t>(std::floor((point.xyz[axis] + reach) / cell_width));
+            const double coordinate = point.xyz[axis];
+            double center = coordinate;
+            double half_width = reach;
+            if (correction) {
+                const double displacement = (*correction)[axis];
+                center -= displacement;
+                // Leave room for rounding before the exact distance checks.
+                const double margin = 8 * std::numeric_limits<double>::epsilon() *
+                    (std::abs(coordinate) + std::abs(displacement) + residual_radius);
+                half_width = residual_radius + margin;
+            }
+            lower[axis] = static_cast<int32_t>(std::floor((center - half_width) / cell_width));
+            upper[axis] = static_cast<int32_t>(std::floor((center + half_width) / cell_width));
         }
         bool complete = true;
         for (auto x = lower[0]; x <= upper[0]; ++x) {
@@ -278,7 +290,8 @@ void RevisitEncoder::queue_scan(Block scan) {
             size_t hits = 0;
             Id candidate = no_entry;
             Offset offset{};
-            const auto complete = visit(point, alignment_range, [&](Id id, const Offset &delta) {
+            const auto complete = visit(point, alignment_range, nullptr, 0,
+                                        [&](Id id, const Offset &delta) {
                 if (installed[id].claim == (scan_epoch | exact_claim)) {
                     hits = 2;
                     return false;
@@ -327,13 +340,16 @@ void RevisitEncoder::queue_scan(Block scan) {
         }
     }
 
-    const auto matching_range = shift ? alignment_range : radius;
+    const auto *correction = shift ? &*shift : nullptr;
+    const auto matching_range = correction ? alignment_range : radius;
+    const auto residual_radius = correction ? std::sqrt(residual_bound) : 0.0;
     for (auto &point : points) {
         if (installed.empty() || point.exact || !point.cell)
             continue;
         size_t hits = 0;
-        const auto complete = visit(point, matching_range, [&](Id id, const Offset &delta) {
-            if (shift && residual_squared(delta, *shift) > residual_bound)
+        const auto complete = visit(point, matching_range, correction, residual_radius,
+                                    [&](Id id, const Offset &delta) {
+            if (correction && residual_squared(delta, *correction) > residual_bound)
                 return true;
             auto &claim = installed[id].claim;
             ++hits;
