@@ -183,6 +183,15 @@ python3 tools/revisit_replay.py build/cloudrevisit build/cloudstream \
 
 Флаг `--bcc` включает объёмно-центрированную решётку в `cloudrevisit`, `revisit_replay.py`, `revisit_tcp.py` и `map_soak.py --mode revisit`. Например, `--bcc --grid-mm 14` задаёт пространственную границу округления 7,83 мм до учёта сопоставления повторных наблюдений.
 
+Короткая проверка BCC на встроенной синтетической карте после `python3 tools/check.py` занимает несколько секунд.
+
+```bash
+python3 tools/map_soak.py build/cloudstream --seconds 5 --batch 2048 \
+  --mode revisit --cloudrevisit build/cloudrevisit --grid-mm 14 --bcc --radius-mm 3 \
+  --new-points 192 --scans-per-frame 12 --align --cloudquality build/cloudquality \
+  --rate 1000000 --summary-only
+```
+
 Чтобы проверить задержку и качество на одном зарегистрированном захвате, используйте `revisit_tcp.py`. Скрипт подаёт сканы с исходными границами и заданным темпом, передаёт поток по локальному TCP с ограничителем 2 Мбит/с и сверяет декодированную карту с независимым эталоном. Отчёт JSON включает требуемый битрейт с бюджетом на обратные подтверждения, P95 от первой входной точки кадра, время осушения очереди и пиковый RSS кодера и декодера. `--require-channel-fit`, `--max-p95-ms`, `--max-drain-ms` и `--max-collision-fraction` добавляют пороги к этому прогону.
 
 ```bash

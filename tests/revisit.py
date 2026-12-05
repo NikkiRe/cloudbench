@@ -135,6 +135,8 @@ assert subprocess.run([revisit, '13', '3', '0', '--align-range-mm=2'],
 # Both candidates fit the wide search, but only one fits the narrower retry.
 distractors = [(x - 0.007, y, z, tag) for x, y, z, tag in anchors]
 run([anchors + distractors, large_shift], anchors + distractors, align_range=16)
+wide_shift = [(x + 0.0135, y, z, tag) for x, y, z, tag in anchors]
+run([anchors, wide_shift], anchors, align_range=16)
 
 # The upper cell is crowded but lies outside the corrected residual
 # neighborhood of the point in the lower cell.
