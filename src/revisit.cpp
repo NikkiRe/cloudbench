@@ -58,13 +58,19 @@ RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_
 
 RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
                                uint32_t alignment_range_mm, MapPacking packing)
+    : RevisitEncoder(radius_mm, grid_mm, align_scans, alignment_range_mm, packing, false) {}
+
+RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
+                               uint32_t alignment_range_mm, MapPacking packing, bool align_yaw)
     : encoder(packing, grid_mm), radius(radius_mm / 1000.0),
       alignment_range(alignment_range_mm ? alignment_range_mm / 1000.0 : radius),
-      cell_width(2 * alignment_range), align_scans(align_scans) {
+      cell_width(2 * alignment_range), align_scans(align_scans), align_yaw(align_yaw) {
     if (align_scans && !radius)
         throw std::invalid_argument("scan alignment needs a positive revisit radius");
     if (alignment_range_mm && (!align_scans || alignment_range_mm < radius_mm))
         throw std::invalid_argument("alignment range needs alignment and must cover the revisit radius");
+    if (align_yaw && !align_scans)
+        throw std::invalid_argument("yaw fitting requires scan alignment");
 }
 
 uint64_t RevisitEncoder::cell_hash(const Cell &cell) noexcept {
@@ -280,105 +286,202 @@ void RevisitEncoder::queue_scan(Block scan) {
     };
 
     struct Alignment {
-        Offset shift;
-        double squared_residual;
+        Offset shift{};
+        double squared_residual = 0;
+        size_t support = 0;
+        Position anchor{};
+        double sine = 0;
+        double one_minus_cosine = 0;
+        std::array<double, 2> lower{};
+        std::array<double, 2> upper{};
+
+        Offset correction(const Position &position) const {
+            if (!sine)
+                return shift;
+            const auto x = double(position[0]) - anchor[0];
+            const auto y = double(position[1]) - anchor[1];
+            return {shift[0] + one_minus_cosine * x + sine * y,
+                    shift[1] + one_minus_cosine * y - sine * x, shift[2]};
+        }
+
+        bool covers(const Position &position) const {
+            return !sine || (lower[0] <= position[0] && position[0] <= upper[0] &&
+                             lower[1] <= position[1] && position[1] <= upper[1]);
+        }
     };
-    const auto fit_translation = [&](double reach, bool require_majority) -> std::optional<Alignment> {
+    struct Vote {
+        Position position;
+        Offset offset;
+    };
+    const auto fit_alignment = [&](double reach, bool require_majority) -> std::optional<Alignment> {
         constexpr size_t sample_limit = 192;
         constexpr size_t minimum_votes = 24;
         const auto residual_bound = squared_radius / 4;
         const auto step = std::max<size_t>(1, (points.size() + sample_limit - 1) / sample_limit);
-        std::vector<std::pair<Id, Offset>> sampled_pairs;
+        std::vector<std::pair<Id, size_t>> sampled_pairs;
         sampled_pairs.reserve(sample_limit);
         size_t sampled = 0;
         for (size_t i = (scan_epoch >> 2) % step; i < points.size(); i += step) {
             ++sampled;
             const auto &point = points[i];
             if (point.exact) {
-                sampled_pairs.emplace_back(point.candidate, Offset{});
+                sampled_pairs.emplace_back(point.candidate, i);
                 continue;
             }
             if (!point.cell)
                 continue;
             size_t hits = 0;
             Id candidate = no_entry;
-            Offset offset{};
             const auto complete = visit(point, reach, nullptr, 0,
-                                        [&](Id id, const Offset &delta) {
+                                        [&](Id id, const Offset &) {
                 if (installed[id].claim == (scan_epoch | exact_claim)) {
                     hits = 2;
                     return false;
                 }
                 candidate = id;
-                offset = delta;
                 return ++hits < 2;
             });
             if (complete && hits == 1)
-                sampled_pairs.emplace_back(candidate, offset);
+                sampled_pairs.emplace_back(candidate, i);
         }
         std::sort(sampled_pairs.begin(), sampled_pairs.end());
-        std::vector<Offset> votes;
+        std::vector<Vote> votes;
         votes.reserve(sampled_pairs.size());
         for (size_t i = 0; i < sampled_pairs.size(); ++i) {
-            const auto &[id, offset] = sampled_pairs[i];
+            const auto &[id, index] = sampled_pairs[i];
             if ((i == 0 || sampled_pairs[i - 1].first != id) &&
-                (i + 1 == sampled_pairs.size() || sampled_pairs[i + 1].first != id))
-                votes.push_back(offset);
+                (i + 1 == sampled_pairs.size() || sampled_pairs[i + 1].first != id)) {
+                const auto &position = points[index].xyz;
+                const auto &previous = installed[id].xyz;
+                votes.push_back({position, {double(position[0]) - previous[0],
+                                            double(position[1]) - previous[1],
+                                            double(position[2]) - previous[2]}});
+            }
         }
-        if (votes.size() >= minimum_votes && 2 * votes.size() >= sampled) {
-            Offset median{};
+        if (votes.size() < minimum_votes || 2 * votes.size() < sampled)
+            return std::nullopt;
+        const auto fit = [&](Alignment model, bool stricter) -> std::optional<Alignment> {
             std::vector<double> component(votes.size());
+            Offset median{};
             for (size_t axis = 0; axis < 3; ++axis) {
                 std::transform(votes.begin(), votes.end(), component.begin(),
-                               [axis](const Offset &offset) { return offset[axis]; });
+                               [axis, &model](const Vote &vote) {
+                    return vote.offset[axis] - model.correction(vote.position)[axis];
+                });
                 auto middle = component.begin() + component.size() / 2;
                 std::nth_element(component.begin(), middle, component.end());
                 median[axis] = *middle;
             }
+            model.shift = median;
             std::vector<double> residuals;
             residuals.reserve(votes.size());
             for (const auto &vote : votes) {
-                const auto error = residual_squared(vote, median);
+                const auto error = residual_squared(vote.offset, model.correction(vote.position));
                 if (error <= residual_bound)
                     residuals.push_back(error);
             }
-            const auto support = 2 * residuals.size();
-            const bool enough_support = require_majority ? support > sampled : support >= sampled;
+            const auto needed = stricter ? (3 * sampled + 4) / 5 :
+                                (sampled + (require_majority ? 2 : 1)) / 2;
+            const bool enough_support = residuals.size() >= needed;
             if (4 * residuals.size() >= 3 * votes.size() && enough_support) {
                 auto percentile = residuals.begin() + (residuals.size() - 1) * 9 / 10;
                 std::nth_element(residuals.begin(), percentile, residuals.end());
                 // Allow a margin above observed noise while keeping the
                 // residual tolerance between one quarter and half a radius.
-                const auto bound = std::clamp(*percentile * 2.25, squared_radius / 16,
-                                              residual_bound);
-                return Alignment{median, bound};
+                model.squared_residual = std::clamp(*percentile * 2.25, squared_radius / 16,
+                                                    residual_bound);
+                model.support = residuals.size();
+                return model;
+            }
+            return std::nullopt;
+        };
+        auto translation = fit(Alignment{}, false);
+        if (!align_yaw || (translation && 20 * translation->support >= 19 * sampled))
+            return translation;
+
+        std::vector<double> angles;
+        angles.reserve(votes.size() * 2);
+        // Long baselines attenuate position noise. Two offsets give distinct
+        // pairs without a quadratic pass through all sample correspondences.
+        const auto minimum_baseline = std::max(0.25, 16 * reach);
+        double max_baseline_sq = 0;
+        for (const auto offset : {votes.size() / 2, votes.size() / 3}) {
+            for (size_t i = 0; i + offset < votes.size(); ++i) {
+                const auto &a = votes[i];
+                const auto &b = votes[i + offset];
+                const auto x = double(b.position[0]) - a.position[0];
+                const auto y = double(b.position[1]) - a.position[1];
+                const auto baseline_sq = x * x + y * y;
+                if (baseline_sq < minimum_baseline * minimum_baseline)
+                    continue;
+                const auto dx = x - (b.offset[0] - a.offset[0]);
+                const auto dy = y - (b.offset[1] - a.offset[1]);
+                angles.push_back(std::atan2(x * dy - y * dx, x * dx + y * dy));
+                max_baseline_sq = std::max(max_baseline_sq, baseline_sq);
             }
         }
-        return std::nullopt;
+        if (angles.size() < minimum_votes)
+            return translation;
+        auto middle = angles.begin() + angles.size() / 2;
+        std::nth_element(angles.begin(), middle, angles.end());
+        const auto angle = *middle;
+        constexpr double max_yaw_rad = 0.02;
+        if (std::abs(angle) > max_yaw_rad || max_baseline_sq * angle * angle < squared_radius / 4)
+            return translation;
+        Alignment yaw;
+        yaw.anchor = votes.front().position;
+        yaw.sine = std::sin(angle);
+        const auto half_sine = std::sin(angle / 2);
+        yaw.one_minus_cosine = 2 * half_sine * half_sine;
+        auto model = fit(yaw, true);
+        if (!model || (translation && model->support <= translation->support + sampled / 20))
+            return translation;
+
+        // Avoid extending a local angular estimate to distant, unseen areas.
+        model->lower.fill(std::numeric_limits<double>::infinity());
+        model->upper.fill(-std::numeric_limits<double>::infinity());
+        for (const auto &vote : votes) {
+            if (residual_squared(vote.offset, model->correction(vote.position)) > residual_bound)
+                continue;
+            for (size_t axis = 0; axis < 2; ++axis) {
+                model->lower[axis] = std::min(model->lower[axis], double(vote.position[axis]));
+                model->upper[axis] = std::max(model->upper[axis], double(vote.position[axis]));
+            }
+        }
+        for (size_t axis = 0; axis < 2; ++axis) {
+            const auto padding = reach + (model->upper[axis] - model->lower[axis]) / 8;
+            model->lower[axis] -= padding;
+            model->upper[axis] += padding;
+        }
+        return model;
     };
 
     std::optional<Alignment> alignment;
     double fitted_range = alignment_range;
     if (align_scans && !installed.empty()) {
-        alignment = fit_translation(fitted_range, false);
+        alignment = fit_alignment(fitted_range, false);
         if (!alignment && fitted_range > radius) {
             // A wide window can make otherwise consistent votes ambiguous.
             // Refit once within a smaller window before using the plain radius.
             fitted_range = std::max(radius, fitted_range * 0.75);
-            alignment = fit_translation(fitted_range, true);
+            alignment = fit_alignment(fitted_range, true);
         }
     }
 
-    const auto *correction = alignment ? &alignment->shift : nullptr;
-    const auto matching_range = alignment ? fitted_range : radius;
     const auto residual_radius = alignment ? std::sqrt(alignment->squared_residual) : 0.0;
     for (auto &point : points) {
         if (installed.empty() || point.exact || !point.cell)
             continue;
+        const auto shift = alignment ? alignment->correction(point.xyz) : Offset{};
+        const auto maximum = fitted_range + residual_radius;
+        const auto corrected = alignment && alignment->covers(point.xyz) &&
+            (!alignment->sine || norm_squared(shift) <= maximum * maximum);
+        const auto *correction = corrected ? &shift : nullptr;
+        const auto matching_range = corrected ? fitted_range : radius;
         size_t hits = 0;
         const auto complete = visit(point, matching_range, correction, residual_radius,
                                     [&](Id id, const Offset &delta) {
-            if (alignment && residual_squared(delta, alignment->shift) > alignment->squared_residual)
+            if (corrected && residual_squared(delta, shift) > alignment->squared_residual)
                 return true;
             auto &claim = installed[id].claim;
             ++hits;

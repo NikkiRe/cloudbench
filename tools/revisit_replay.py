@@ -70,8 +70,8 @@ def simulate_queue(wire, events_path, timing, args):
 
 def replay(args, framed, wire, restored, radius, grid, group, events_path):
     encode = [args.cloudrevisit.resolve(), str(args.stride), str(radius), str(grid), str(group)]
-    if args.align and radius:
-        encode.append('--align')
+    if radius and (args.align or args.align_yaw):
+        encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm and radius:
         encode.append(f'--align-range-mm={args.align_range_mm}')
     if args.bcc:
@@ -137,7 +137,7 @@ def measure(args, counts, work, scorer, reference, timing):
     if timing:
         header += ['input_rate', 'modeled_network_mbps', 'input_duration_s', 'timestamp_field',
                    'channel_mbps', 'modeled_p95_ms', 'modeled_drain_ms']
-    header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits']
+    header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
@@ -154,7 +154,8 @@ def measure(args, counts, work, scorer, reference, timing):
         if restored.stat().st_size != XYZ_TAG.size * points:
             raise ValueError('decoded map count disagrees with transmitted updates')
         bits = 8 * network / observed
-        alignment = bool(radius and (args.align or args.align_range_mm))
+        yaw = bool(radius and args.align_yaw)
+        alignment = bool(radius and (args.align or yaw or args.align_range_mm))
         alignment_range = (args.align_range_mm or radius) if alignment else 0
         row = [len(counts), group, observed, radius, grid,
                int(alignment), alignment_range, points, frames,
@@ -197,12 +198,13 @@ def measure(args, counts, work, scorer, reference, timing):
             if recommended is None or rank < recommended[0]:
                 recommended = rank, {
                     'radius_mm': radius, 'grid_mm': grid, 'scans_per_frame': group,
-                    'align': alignment, 'align_range_mm': alignment_range,
+                    'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
                     'collision_fraction': collisions,
                 }
-        row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact), int(passed)]
+        row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
+                int(passed), int(yaw)]
         writer.writerow(row)
         sys.stdout.flush()
     return failed, recommended
@@ -224,8 +226,10 @@ def main():
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
                         help='one or more counts of scans to group in a wire frame')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
+    parser.add_argument('--align-yaw', action='store_true',
+                        help='also fit a small rotation around Z when radius is positive')
     parser.add_argument('--align-range-mm', type=int,
-                        help='allow wider matches only after fitting a coherent translation')
+                        help='allow wider matches only after a coherent alignment fit')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--measure-rss', action='store_true')
     parser.add_argument('--fused-reference', type=Path)

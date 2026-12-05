@@ -33,10 +33,11 @@ def decode(wire):
     return set(rows)
 
 
-def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False, align_range=None):
+def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False, align_range=None,
+        align_yaw=False):
     command = [revisit, str(record.size), str(radius), str(grid), str(group)]
-    if align:
-        command.append('--align')
+    if align or align_yaw:
+        command.append('--align-yaw' if align_yaw else '--align')
     if align_range is not None:
         command.append(f'--align-range-mm={align_range}')
     wire = subprocess.check_output(command, input=framed(scans, record))
@@ -138,6 +139,24 @@ run([anchors + distractors, large_shift], anchors + distractors, align_range=16)
 wide_shift = [(x + 0.0135, y, z, tag) for x, y, z, tag in anchors]
 run([anchors, wide_shift], anchors, align_range=16)
 
+# A small rotation over a wide, registered scan cannot be fitted by a common
+# translation. A new point and two co-visible competitors still survive.
+yaw_anchors = [((i % 40 - 19.5) * .11, (i // 40 - 5.5) * .19, i % 5 * .035, i % 3)
+               for i in range(480)]
+angle = 0.0045
+rotated = [(math.cos(angle) * x - math.sin(angle) * y + .001,
+            math.sin(angle) * x + math.cos(angle) * y - .001, z, tag)
+           for x, y, z, tag in yaw_anchors]
+far_novel = (9.0, 0.0, 0.0, 2)
+run([yaw_anchors, [*rotated, far_novel]], [*yaw_anchors, far_novel],
+    align_range=16, align_yaw=True, group=2)
+x, y, z, tag = rotated[0]
+competitor = (x + .0002, y, z, tag)
+run([yaw_anchors, [*rotated, far_novel, competitor]],
+    [*yaw_anchors, far_novel, rotated[0], competitor], align_range=16, align_yaw=True)
+run([anchors, wide_shift], anchors, align_range=16, align_yaw=True)
+assert subprocess.run([revisit, '13', '0', '0', '--align-yaw'], capture_output=True).returncode
+
 # The upper cell is crowded but lies outside the corrected residual
 # neighborhood of the point in the lower cell.
 dense_neighbor = points(*(0.028 + i * 0.00001 for i in range(40)))
@@ -212,16 +231,17 @@ with tempfile.TemporaryDirectory() as work:
     assert accepted['collision_fraction'] == '0.0' and float(accepted['modeled_network_mbps']) < 1
     timeline = [*command, '--radius-mm', '0', '3', '--scans-per-frame', '1', '2',
                 '--timestamp-field', 'timebase', '--max-p95-ms', '20',
-                '--max-collision-fraction', '0.1', '--recommend']
+                '--max-collision-fraction', '0.1', '--recommend', '--align-yaw']
     pick = subprocess.run(timeline, capture_output=True, text=True, check=True)
     rows = {(row['radius_mm'], row['scans_per_frame']): row
             for row in csv.DictReader(pick.stdout.splitlines())}
     assert rows['3', '1']['within_limits'] == '1'
     assert rows['3', '2']['within_limits'] == '0'
+    assert rows['0', '1']['align_yaw'] == '0' and rows['3', '1']['align_yaw'] == '1'
     assert 50 <= float(rows['3', '2']['modeled_p95_ms']) < 60
     assert rows['3', '1']['input_duration_s'] == '0.1'
     selected = json.loads(pick.stderr.split('recommended profile ', 1)[1])
-    assert (selected['radius_mm'], selected['scans_per_frame']) == (3, 1)
+    assert (selected['radius_mm'], selected['scans_per_frame'], selected['align_yaw']) == (3, 1, True)
     rejected = subprocess.run([*timeline, '--channel-mbps', '0.00001'],
                               capture_output=True, text=True)
     assert rejected.returncode == 1 and 'modeled bitrate' in rejected.stderr

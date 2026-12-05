@@ -28,6 +28,7 @@ uint32_t parse(std::string_view text) {
 
 int main(int argc, char **argv) try {
     bool align = false;
+    bool align_yaw = false;
     bool frame_events = false;
     bool scan_events = false;
     bool bcc = false;
@@ -38,6 +39,8 @@ int main(int argc, char **argv) try {
         const std::string_view option(argv[argc - 1]);
         if (option == "--align" && !align) {
             align = true;
+        } else if (option == "--align-yaw" && !align_yaw) {
+            align_yaw = true;
         } else if ((option == "--frame-events" || option == "--frame-events=scan") && !frame_events) {
             frame_events = true;
             scan_events = option == "--frame-events=scan";
@@ -57,14 +60,14 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--align] [--align-range-mm=MM] [--frame-events[=scan]] [--bcc|--bcc-compact]");
+            "[--align|--align-yaw] [--align-range-mm=MM] [--frame-events[=scan]] [--bcc|--bcc-compact]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
     const auto packing = bcc_compact ? MapPacking::morton_bcc_compact :
                          bcc ? MapPacking::morton_bcc : MapPacking::morton;
-    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || alignment_range, alignment_range,
-                           packing);
+    RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || align_yaw || alignment_range,
+                           alignment_range, packing, align_yaw);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;
     const auto flush_ms = argc == 6 ? parse(argv[5]) : 0;
     if (!scans_per_frame)
