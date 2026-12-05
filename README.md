@@ -26,7 +26,7 @@ ctest --test-dir build --output-on-failure
 
 ## Вызов из C++
 
-Подключите каталог проекта через `add_subdirectory(...)`, затем `target_link_libraries(app PRIVATE cloudbench)`. Буфер хранит записи одинакового размера. Первые 12 байт каждой записи — три little-endian float32 (метры). Остальные байты — атрибуты с заранее согласованной схемой. Функции `encode` и `decode` работают с одним блоком, `benchmark` разбивает весь вход на блоки.
+Подключите каталог проекта через `add_subdirectory(...)`, затем `target_link_libraries(app PRIVATE cloudbench)`. CMake передаст приложению путь к заголовкам и требование C++20. Буфер хранит записи одинакового размера. Первые 12 байт каждой записи — три little-endian float32 (метры). Остальные байты — атрибуты с заранее согласованной схемой. Функции `encode` и `decode` работают с одним блоком, `benchmark` разбивает весь вход на блоки.
 
 ```cpp
 #include <cloudbench/cloudbench.hpp>
