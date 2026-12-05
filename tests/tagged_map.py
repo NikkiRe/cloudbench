@@ -140,7 +140,7 @@ def check_grid():
     for batch in (1, 2, 4, len(points)):
         encode = [STREAM, 'encode', 'map-grid', '13', str(batch), '10']
         stream = subprocess.check_output(encode, input=tagged(points))
-        assert stream[4] == 6
+        assert stream[4] == 7
         restored = subprocess.check_output(decode, input=stream)
         assert len(restored) == len(expected) * XYZ_TAG.size
         assert set(XYZ_TAG.iter_unpack(restored)) == set(XYZ_TAG.iter_unpack(tagged(expected)))
@@ -149,10 +149,31 @@ def check_grid():
     wide = tagged([(-2000, 0, 0, 1), (2000, 0, 0, 2)])
     stream = subprocess.check_output([STREAM, 'encode', 'map-grid', '13', '2', '1'], input=wide)
     assert subprocess.check_output(decode, input=stream) == wide
+
+    # Method 6 from an earlier sender contains a rounded and an exact subframe.
+    legacy = bytes.fromhex(
+        '434c4401060000000d0000000200000002000000600000000a0000002a000000'
+        '434c4401050000000d00000001000000010000001200000028b52ffd200e4d000018000007010006c002'
+        '434c4401020000000d00000001000000010000001600000028b52ffd200d6900006f12033b6f12033b6f12033b07')
+    assert subprocess.check_output(decode, input=legacy) == tagged([center, neighbor])
     for offset, value in ((24, 0), (28, 2**32 - 1)):
-        invalid = bytearray(stream)
+        invalid = bytearray(legacy)
         struct.pack_into('<I', invalid, offset, value)
         assert subprocess.run(decode, input=invalid, capture_output=True).returncode
+    invalid = bytearray(stream)
+    invalid[24] ^= 0xff
+    assert subprocess.run(decode, input=invalid, capture_output=True).returncode
+
+    # Keep the separate compressed lanes for large updates in the same stream.
+    dense = [(x / 200, 1, 0, 3) for x in range(2049)]
+    mixed = subprocess.check_output(
+        [STREAM, 'encode', 'map-grid', '13', '2049', '5'],
+        input=tagged(dense + [center, neighbor]))
+    assert mixed[4] == 6
+    assert mixed[28 + struct.unpack_from('<I', mixed, 20)[0]] == 7
+    restored = subprocess.check_output(decode, input=mixed)
+    assert len(restored) == (len(dense) + 2) * XYZ_TAG.size
+    assert set(XYZ_TAG.iter_unpack(restored)) == set(XYZ_TAG.iter_unpack(tagged(dense + [center, neighbor])))
 
 
 def check_grid_representative_growth():

@@ -8,9 +8,11 @@ import socket
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryFile
 
-from map_quality import LIVOX_TAG, XYZ_TAG
+from map_quality import LIVOX_TAG, XYZ_TAG, compare
 from map_replay import HEADER
 
 
@@ -36,7 +38,8 @@ def load_tracks(source, stride, count):
     return list(distinct.values()), list(distinct)
 
 
-def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate):
+def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate,
+           grid_mm):
     chunk = math.ceil(8192 / novel) * novel
     positions, millimeters = load_tracks(observations, stride, batch + chunk)
     seed = millimeters[batch:]
@@ -55,7 +58,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
              'map_points': 0, 'network_bytes': 0, 'last_ready_s': 0.0,
              'last_delivery_s': 0.0,
              'peak_sender_rss_kib': 0, 'peak_receiver_rss_kib': 0,
-             'max_input_lateness_ms': 0.0, 'max_undelivered_batches': 0}
+             'max_input_lateness_ms': 0.0, 'max_undelivered_batches': 0,
+             'offline_verification_s': 0.0}
     ready_lags, full_lags = [], []
 
     def produce(encoder):
@@ -97,23 +101,49 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
         expected.put(None)
 
     def verify(decoder):
-        while True:
-            item = expected.get(timeout=12)
-            if item is None:
-                if decoder.stdout.read(1):
-                    raise ValueError('extra point data after last batch')
-                return
-            first_observation, ready, rows = item
-            actual = decoder.stdout.read(len(rows))
-            if (len(actual) != len(rows) or
-                    set(XYZ_TAG.iter_unpack(actual)) != set(XYZ_TAG.iter_unpack(rows))):
-                raise ValueError(f'wrong tagged map output after {stats["received_frames"]} frames')
-            now = time.monotonic()
-            ready_lags.append(max(0, now - ready) * 1000)
-            full_lags.append((now - first_observation) * 1000)
-            stats['received_frames'] += 1
-            stats['map_points'] += len(rows) // XYZ_TAG.size
-            stats['last_delivery_s'] = now - start
+        with ExitStack() as files:
+            reference = files.enter_context(TemporaryFile()) if grid_mm else None
+            restored = files.enter_context(TemporaryFile()) if grid_mm else None
+            batch_sizes = []
+            while True:
+                item = expected.get(timeout=12)
+                if item is None:
+                    if decoder.stdout.read(1):
+                        raise ValueError('extra point data after last batch')
+                    break
+                first_observation, ready, rows = item
+                actual = decoder.stdout.read(len(rows))
+                if len(actual) != len(rows):
+                    raise ValueError(f'short tagged map output at frame {stats["received_frames"]}')
+                if grid_mm:
+                    reference.write(rows)
+                    restored.write(actual)
+                    batch_sizes.append(len(rows))
+                elif set(XYZ_TAG.iter_unpack(actual)) != set(XYZ_TAG.iter_unpack(rows)):
+                    raise ValueError(f'wrong tagged map output after {stats["received_frames"]} frames')
+                now = time.monotonic()
+                ready_lags.append(max(0, now - ready) * 1000)
+                full_lags.append((now - first_observation) * 1000)
+                stats['received_frames'] += 1
+                stats['map_points'] += len(rows) // XYZ_TAG.size
+                stats['last_delivery_s'] = now - start
+
+            if grid_mm:
+                begin = time.monotonic()
+                reference.seek(0)
+                restored.seek(0)
+                bound = math.nextafter(math.sqrt(3) * grid_mm / 2000, math.inf)
+                seen = set()
+                for index, size in enumerate(batch_sizes):
+                    source = list(XYZ_TAG.iter_unpack(reference.read(size)))
+                    decoded = list(XYZ_TAG.iter_unpack(restored.read(size)))
+                    previous = len(seen)
+                    seen.update(decoded)
+                    if len(seen) - previous != len(decoded):
+                        raise ValueError(f'duplicate tagged point in rounded frame {index}')
+                    if compare(source, decoded, bound)['matched'] != len(source):
+                        raise ValueError(f'rounded frame {index} exceeds its error bound')
+                stats['offline_verification_s'] = time.monotonic() - begin
 
     def sample_rss(encoder, decoder):
         output = subprocess.check_output(['ps', '-o', 'pid=,rss=', '-p',
@@ -130,9 +160,12 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
         with socket.create_connection(listener.getsockname(), timeout=12) as outgoing:
             outgoing.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             incoming, _ = listener.accept()
+            encode = [stream, 'encode', mode, '13', str(batch)]
+            if grid_mm:
+                encode.append(str(grid_mm))
             with incoming, subprocess.Popen([stream, 'decode', 'map'], stdin=incoming,
                                              stdout=subprocess.PIPE) as decoder, subprocess.Popen(
-                         [stream, 'encode', mode, '13', str(batch)], stdin=subprocess.PIPE,
+                         encode, stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE) as encoder, ThreadPoolExecutor(2) as pool:
                 source = pool.submit(produce, encoder)
                 receiver = pool.submit(verify, decoder)
@@ -167,7 +200,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                             receiver.result()
                     outgoing.shutdown(socket.SHUT_WR)
                     source.result(timeout=12)
-                    receiver.result(timeout=12)
+                    receiver.result(timeout=None if grid_mm else 12)
                     assert encoder.wait(timeout=12) == decoder.wait(timeout=12) == 0
                 finally:
                     for process in (encoder, decoder):
@@ -182,7 +215,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
     stats['network_bits_per_observation'] = 8 * stats['network_bytes'] / stats['observed']
     print(json.dumps({'elapsed_s': time.monotonic() - start, 'mode': mode,
                       'new_points_per_batch': novel, 'fixed_input_rate': fixed_rate,
-                      **stats}, indent=2), flush=True)
+                      'grid_mm': grid_mm, **stats}, indent=2), flush=True)
 
 
 def main():
@@ -190,7 +223,8 @@ def main():
     parser.add_argument('cloudstream', type=Path)
     parser.add_argument('observations', type=Path)
     parser.add_argument('--seconds', type=float, required=True)
-    parser.add_argument('--mode', choices=('map', 'map-morton'), default='map-morton')
+    parser.add_argument('--mode', choices=('map', 'map-morton', 'map-grid'), default='map-morton')
+    parser.add_argument('--grid-mm', type=int, help='explicit rounding step for map-grid')
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
     parser.add_argument('--batch', type=int, default=8192)
     parser.add_argument('--new-points', type=int, help='new points per batch after the first')
@@ -204,8 +238,13 @@ def main():
     novel = args.batch // 32 if args.new_points is None else args.new_points
     if not 1 <= novel <= args.batch:
         parser.error('new-points must be between 1 and batch')
+    if args.mode == 'map-grid':
+        if args.grid_mm is None or not 1 <= args.grid_mm <= 2**28:
+            parser.error('map-grid requires a grid-mm between 1 and 2^28')
+    elif args.grid_mm is not None:
+        parser.error('grid-mm requires map-grid mode')
     runner(args.seconds, args.mode, args.cloudstream.resolve(), args.observations,
-           args.stride, args.batch, novel, args.rate)
+           args.stride, args.batch, novel, args.rate, args.grid_mm)
 
 
 if __name__ == '__main__':

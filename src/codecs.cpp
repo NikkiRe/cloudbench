@@ -16,7 +16,8 @@ namespace {
 constexpr unsigned header_size = 24;
 constexpr unsigned limit = 64 * 1024 * 1024;
 enum Method : std::uint8_t {
-    raw, zstd, delta, dedup, millimeter, morton_map, rounded_map
+    raw, zstd, delta, dedup, millimeter, morton_map, rounded_map,
+    compact_rounded_map
 };
 void check(bool valid, const char *message) {
     if (!valid)
@@ -244,6 +245,8 @@ constexpr uint64_t morton_key_limit = uint64_t{1} << 63;
 constexpr size_t morton_origin_bytes = 12;
 constexpr size_t morton_max_point_bytes = 10; // Up to 9 for the key delta, one tag.
 constexpr size_t rounded_prefix_size = 8;
+constexpr size_t compact_rounded_prefix_size = 12;
+constexpr size_t compact_rounded_point_limit = 2048;
 
 uint64_t spread_bits(uint64_t bits) {
     bits = (bits | bits << 32) & 0x001f00000000ffffULL;
@@ -284,7 +287,9 @@ uint64_t read_key_delta(View data, size_t &position) {
 
 // Store a shared integer origin, increasing Morton keys as deltas, and a
 // separate tag lane. Out-of-grid coordinates use the existing exact codec.
-Bytes pack_morton_map(View records, int32_t step = 1) {
+Bytes morton_data(View records, int32_t step) {
+    if (records.empty())
+        return {};
     struct Point {
         std::array<int32_t, 3> xyz;
         uint8_t tag;
@@ -334,23 +339,33 @@ Bytes pack_morton_map(View records, int32_t step = 1) {
     }
     for (const auto &entry : entries)
         data.push_back(entry.second);
-    return make_frame(compress(data, 1), morton_map, false, map_stride, count,
-                      count);
+    return data;
 }
 
-Decoded unpack_morton_map(View frame, int32_t step = 1) {
-    const auto count = read32(frame, 12);
-    const auto payload = frame.subspan(header_size);
+Bytes pack_morton_map(View records, int32_t step = 1) {
+    auto data = morton_data(records, step);
+    if (data.empty())
+        return {};
+    const auto count = records.size() / map_stride;
+    return make_frame(compress(data, 1), morton_map, false, map_stride, count, count);
+}
+
+Bytes expand(View payload, size_t minimum, size_t maximum) {
     check(zcheck(ZSTD_findFrameCompressedSize(payload.data(), payload.size())) ==
-              payload.size(), "extra Morton payload");
+              payload.size(), "extra compressed map payload");
     const auto size = ZSTD_getFrameContentSize(payload.data(), payload.size());
-    check(size >= morton_origin_bytes + 2 * size_t(count) &&
-              size <= morton_origin_bytes + morton_max_point_bytes * count,
-          "invalid Morton payload size");
+    check(size >= minimum && size <= maximum, "invalid map payload size");
     Bytes data(size);
     check(zcheck(ZSTD_decompress(data.data(), data.size(), payload.data(),
                                  payload.size())) == size,
-          "decoded Morton length mismatch");
+          "decoded map length mismatch");
+    return data;
+}
+
+Decoded unpack_morton_data(View data, uint32_t count, int32_t step) {
+    check(data.size() >= morton_origin_bytes + 2 * size_t(count) &&
+              data.size() <= morton_origin_bytes + morton_max_point_bytes * count,
+          "invalid Morton data size");
 
     std::array<int32_t, 3> origin;
     for (size_t axis = 0; axis < 3; ++axis) {
@@ -358,9 +373,9 @@ Decoded unpack_morton_map(View frame, int32_t step = 1) {
         check(origin[axis] >= -grid_limit && origin[axis] <= grid_limit,
               "invalid Morton origin");
     }
-    View keys = View(data).subspan(morton_origin_bytes,
-                                   size - morton_origin_bytes - count);
-    View tags = View(data).last(count);
+    View keys = data.subspan(morton_origin_bytes,
+                             data.size() - morton_origin_bytes - count);
+    View tags = data.last(count);
     Bytes records;
     records.reserve(size_t(count) * map_stride);
     uint64_t key = 0;
@@ -382,6 +397,14 @@ Decoded unpack_morton_map(View frame, int32_t step = 1) {
     }
     check(position == keys.size(), "extra Morton deltas");
     return {std::move(records), map_stride, count};
+}
+
+Decoded unpack_morton_map(View frame, int32_t step = 1) {
+    const auto count = read32(frame, 12);
+    auto data = expand(frame.subspan(header_size),
+                       morton_origin_bytes + 2 * size_t(count),
+                       morton_origin_bytes + morton_max_point_bytes * count);
+    return unpack_morton_data(data, count, step);
 }
 
 Decoded unpack(View frame, Method method) {
@@ -436,24 +459,53 @@ bool grid_center(View point, int32_t step, std::span<uint8_t> center) {
     return true;
 }
 
-Bytes pack_rounded_map(View centers, View exceptions, uint32_t step) {
-    Bytes grid;
-    if (!centers.empty()) {
-        grid = pack_morton_map(centers, int32_t(step));
-        if (grid.empty())
-            grid = pack({centers, map_stride}, millimeter);
-    }
-    Bytes exact;
-    if (!exceptions.empty())
-        exact = pack({exceptions, map_stride}, delta);
+size_t compact_rounded_maximum(size_t count) {
+    return compact_rounded_prefix_size + morton_origin_bytes + count * map_stride;
+}
+
+Bytes pack_rounded_subframes(View centers, View exceptions, uint32_t step,
+                            size_t count) {
+    auto grid = pack_morton_map(centers, int32_t(step));
+    if (grid.empty() && !centers.empty())
+        grid = pack({centers, map_stride}, millimeter);
+    auto exact = exceptions.empty() ? Bytes{} : pack({exceptions, map_stride}, delta);
     Bytes payload;
     payload.reserve(rounded_prefix_size + grid.size() + exact.size());
     append32(payload, step);
     append32(payload, grid.size());
     payload.insert(payload.end(), grid.begin(), grid.end());
     payload.insert(payload.end(), exact.begin(), exact.end());
-    const auto count = (centers.size() + exceptions.size()) / map_stride;
     return make_frame(payload, rounded_map, false, map_stride, count, count);
+}
+
+Bytes pack_rounded_map(View centers, View exceptions, uint32_t step) {
+    const auto count = (centers.size() + exceptions.size()) / map_stride;
+    if (count > compact_rounded_point_limit)
+        return pack_rounded_subframes(centers, exceptions, step, count);
+
+    auto grid = centers.empty() ? Bytes{} : morton_data(centers, int32_t(step));
+    View remainder = exceptions;
+    Bytes combined;
+    if (grid.empty() && !centers.empty()) {
+        if (exceptions.empty()) {
+            remainder = centers;
+        } else {
+            combined.reserve(centers.size() + exceptions.size());
+            combined.insert(combined.end(), centers.begin(), centers.end());
+            combined.insert(combined.end(), exceptions.begin(), exceptions.end());
+            remainder = combined;
+        }
+    }
+    const auto exact = transform(remainder, map_stride, false);
+    Bytes data;
+    data.reserve(compact_rounded_prefix_size + grid.size() + exact.size());
+    append32(data, step);
+    append32(data, grid.empty() ? 0 : centers.size() / map_stride);
+    append32(data, grid.size());
+    data.insert(data.end(), grid.begin(), grid.end());
+    data.insert(data.end(), exact.begin(), exact.end());
+    return make_frame(compress(data, 1), compact_rounded_map, false, map_stride,
+                      count, count);
 }
 
 Decoded unpack_rounded_map(View frame) {
@@ -488,6 +540,31 @@ Decoded unpack_rounded_map(View frame) {
     return decoded;
 }
 
+Decoded unpack_compact_rounded_map(View frame) {
+    const auto count = read32(frame, 12);
+    const auto data = expand(frame.subspan(header_size), compact_rounded_prefix_size,
+                             compact_rounded_maximum(count));
+    const auto step = read32(data, 0), grid_count = read32(data, 4), grid_size = read32(data, 8);
+    const auto body_size = data.size() - compact_rounded_prefix_size;
+    check(step && step <= grid_limit && grid_count <= count && grid_size <= body_size &&
+              bool(grid_count) == bool(grid_size) &&
+              body_size - grid_size == size_t(count - grid_count) * map_stride,
+          "invalid compact rounded map layout");
+    const auto remainder = View(data).subspan(compact_rounded_prefix_size + grid_size);
+    Bytes records;
+    if (grid_count) {
+        records = unpack_morton_data(View(data).subspan(compact_rounded_prefix_size, grid_size),
+                                     grid_count, int32_t(step)).records;
+    }
+    if (!remainder.empty()) {
+        auto exact = transform(remainder, map_stride, true);
+        if (records.empty())
+            return {std::move(exact), map_stride, count};
+        records.insert(records.end(), exact.begin(), exact.end());
+    }
+    return {std::move(records), map_stride, count};
+}
+
 size_t table_capacity(size_t current, size_t maximum, size_t count) {
     if (count <= current - current / 4)
         return current;
@@ -515,7 +592,7 @@ bool empty_map_key(View record) noexcept {
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
-              f[2] == 'D' && f[3] == 1 && f[4] <= rounded_map &&
+              f[2] == 'D' && f[3] == 1 && f[4] <= compact_rounded_map &&
               (f[5] == 0 || (f[4] == millimeter && f[5] == 1)) && !f[6] &&
               !f[7],
           "bad frame header");
@@ -535,6 +612,12 @@ size_t frame_size(View f) {
                   bytes <= subframe_overhead +
                                2 * ZSTD_compressBound(size_t(n) * (map_stride + 1)),
               "invalid rounded map frame dimensions");
+        return header_size + bytes;
+    }
+    if (f[4] == compact_rounded_map) {
+        check(stride == map_stride && n && n == k && n <= limit / map_stride &&
+                  bytes && bytes <= ZSTD_compressBound(compact_rounded_maximum(n)),
+              "invalid compact rounded map frame dimensions");
         return header_size + bytes;
     }
     check(stride >= 12 && stride <= 4096 && n <= limit / stride && k <= n &&
@@ -811,6 +894,8 @@ Decoded decode_map_update(View frame) {
           "invalid map frame layout");
     if (frame[4] == rounded_map)
         return unpack_rounded_map(frame);
+    if (frame[4] == compact_rounded_map)
+        return unpack_compact_rounded_map(frame);
     if (frame[4] == morton_map)
         return unpack_morton_map(frame);
     return MillimeterCodec{}.decode(frame);
