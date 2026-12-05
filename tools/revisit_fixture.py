@@ -29,6 +29,18 @@ def load_seeds(source, stride):
     return list(points.values())
 
 
+def rotate_repeats(points, angle):
+    if not points or not angle:
+        yield from points
+        return
+    origin_x = math.fsum(point[0] for point in points) / len(points)
+    origin_y = math.fsum(point[1] for point in points) / len(points)
+    sine, cosine = math.sin(angle), math.cos(angle)
+    for x, y, z, tag in points:
+        dx, dy = x - origin_x, y - origin_y
+        yield origin_x + cosine * dx - sine * dy, origin_y + sine * dx + cosine * dy, z, tag
+
+
 def generate(args):
     seeds = load_seeds(args.source, args.source_stride)
     rng = random.Random(args.seed)
@@ -37,6 +49,7 @@ def generate(args):
     counts = [SCAN_SIZE] * (4 + args.scans)
     jitter = args.jitter_mm / 1000
     drift = args.drift_mm / 1000
+    yaw = math.radians(args.yaw_deg)
     # Move each new copy into a separate region of the synthetic map.
     xs = [p[0] for p in seeds]
     region_size = max(120, math.ceil(max(xs) - min(xs)) + 1)
@@ -45,6 +58,8 @@ def generate(args):
         for scan in range(args.scans):
             observed = rng.sample(truth[-INITIAL_POINTS:], SCAN_SIZE - args.novel)
             dx, dy, dz = (rng.uniform(-drift, drift) for _ in range(3))
+            if yaw:
+                observed = rotate_repeats(observed, rng.uniform(-yaw, yaw))
             out.write(b''.join(
                 XYZ_TAG.pack(x + dx + rng.uniform(-jitter, jitter),
                              y + dy + rng.uniform(-jitter, jitter),
@@ -69,12 +84,14 @@ def main():
     parser.add_argument('--novel', type=int, default=64, help='new points per scan')
     parser.add_argument('--drift-mm', type=float, default=1.2, help='maximum scan shift per axis')
     parser.add_argument('--jitter-mm', type=float, default=0.35, help='maximum local noise per axis')
+    parser.add_argument('--yaw-deg', type=float, default=0,
+                        help='maximum random rotation of repeated points around Z in each scan')
     parser.add_argument('--seed', type=int, default=938421)
     args = parser.parse_args()
     if args.scans <= 0 or not 1 <= args.novel <= SCAN_SIZE:
         parser.error('scans must be positive and novel between 1 and 2048')
-    if not all(math.isfinite(x) and x >= 0 for x in (args.drift_mm, args.jitter_mm)):
-        parser.error('drift and jitter must be finite and nonnegative')
+    if not all(math.isfinite(x) and x >= 0 for x in (args.drift_mm, args.jitter_mm, args.yaw_deg)):
+        parser.error('drift, jitter and yaw must be finite and nonnegative')
     try:
         generate(args)
     except (OSError, ValueError, OverflowError) as error:
