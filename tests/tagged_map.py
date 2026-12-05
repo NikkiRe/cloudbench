@@ -309,6 +309,18 @@ def check_bcc_compact_exceptions():
     assert subprocess.check_output(decode, input=fallback + compact) == independent + output
 
 
+def check_signed_zero_representative():
+    first = (-0.0, 0.002, -0.0, 3)
+    same = (0.0, 0.002, 0.0, 3)
+    center = (0.0, 0.0, 0.0, 3)
+    for batch in (1, 3):
+        wire = subprocess.check_output(
+            [STREAM, 'encode', 'map-bcc-compact', '13', str(batch), '14'],
+            input=tagged([first, same, center]))
+        output = subprocess.check_output([STREAM, 'decode', 'map'], input=wire)
+        assert output == tagged([center, first])
+
+
 if __name__ == '__main__':
     check_stream()
     check_tolerance()
@@ -318,3 +330,4 @@ if __name__ == '__main__':
     check_fused_replay()
     check_bcc()
     check_bcc_compact_exceptions()
+    check_signed_zero_representative()

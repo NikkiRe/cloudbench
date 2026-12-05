@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -82,20 +84,29 @@ class MapUpdateEncoder {
     struct Hash {
         std::size_t operator()(const Record &) const noexcept;
     };
+    using PointId = std::uint32_t;
+    static constexpr PointId no_point = std::numeric_limits<PointId>::max();
+    struct StoredPoint {
+        Record key;
+        std::uint8_t negative_zero_axes = 0;
+        Record original() const noexcept;
+    };
     struct Shard {
-        std::vector<Record> records;
+        std::vector<PointId> point_ids;
         std::size_t count = 0;
     };
     struct RepresentativeShard {
         std::vector<std::uint32_t> hashes;
-        std::vector<Record> originals;
+        std::vector<PointId> point_ids;
         std::size_t count = 0;
     };
     static constexpr unsigned shard_bits = 6;
     static std::size_t shard_index(std::size_t hash) noexcept;
-    static std::size_t slot(std::span<const Record>, const Record &,
+    template <class Pool>
+    static std::size_t slot(const Pool &, std::span<const PointId>, const Record &,
                             std::size_t hash) noexcept;
-    static void reserve_points(Shard &, std::size_t count);
+    template <class Pool>
+    static void reserve_points(Shard &, const Pool &, std::size_t count);
     static std::uint32_t representative_hash(std::size_t hash) noexcept;
     static std::size_t representative_shard(std::uint32_t hash) noexcept;
     std::size_t representative_slot(const RepresentativeShard &, const Record &,
@@ -104,8 +115,9 @@ class MapUpdateEncoder {
     void erase_representative(const Record &) noexcept;
     MapPacking packing;
     std::uint32_t grid_mm;
+    std::deque<StoredPoint> stored_points;
     std::array<Shard, 1 << shard_bits> seen;
-    // The full center can be reconstructed from its original tagged point.
+    // Both indexes refer to the same stable points.
     std::array<RepresentativeShard, 1 << shard_bits> representatives;
 };
 Decoded decode_map_update(View frame);

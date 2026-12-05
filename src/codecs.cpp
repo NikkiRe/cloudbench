@@ -726,10 +726,6 @@ size_t free_slot(std::span<const uint32_t> hashes, uint32_t hash) noexcept {
     return index;
 }
 
-bool empty_map_key(View record) noexcept {
-    // Both bytes set to 0xff encode a NaN in X, excluded from map keys.
-    return record[2] == 0xff && record[3] == 0xff;
-}
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
@@ -802,28 +798,38 @@ size_t MapUpdateEncoder::shard_index(size_t hash) noexcept {
     return hash >> (std::numeric_limits<size_t>::digits - shard_bits);
 }
 
-size_t MapUpdateEncoder::slot(std::span<const Record> table, const Record &point,
-                              size_t hash) noexcept {
+MapUpdateEncoder::Record MapUpdateEncoder::StoredPoint::original() const noexcept {
+    auto record = key;
+    for (size_t axis = 0; axis < 3; ++axis)
+        if (negative_zero_axes & (1u << axis))
+            record[axis * 4 + 3] = 0x80;
+    return record;
+}
+
+template <class Pool>
+size_t MapUpdateEncoder::slot(const Pool &pool, std::span<const PointId> table,
+                              const Record &point, size_t hash) noexcept {
     const auto mask = table.size() - 1;
     auto index = hash & mask;
-    while (!empty_map_key(table[index]) && table[index] != point)
+    while (table[index] != no_point && pool[table[index]].key != point)
         index = (index + 1) & mask;
     return index;
 }
 
-void MapUpdateEncoder::reserve_points(Shard &shard, size_t count) {
-    auto &records = shard.records;
-    const auto capacity = table_capacity(records.size(), records.max_size(), count);
-    if (capacity == records.size())
+template <class Pool>
+void MapUpdateEncoder::reserve_points(Shard &shard, const Pool &pool, size_t count) {
+    auto &points = shard.point_ids;
+    const auto capacity = table_capacity(points.size(), points.max_size(), count);
+    if (capacity == points.size())
         return;
-    Record empty;
-    empty.fill(0xff);
-    std::vector<Record> grown(capacity, empty);
-    for (const auto &point : records) {
-        if (point != empty)
-            grown[slot(grown, point, Hash{}(point))] = point;
+    std::vector<PointId> grown(capacity, no_point);
+    for (const auto id : points) {
+        if (id == no_point)
+            continue;
+        const auto &key = pool[id].key;
+        grown[slot(pool, grown, key, Hash{}(key))] = id;
     }
-    records.swap(grown);
+    points.swap(grown);
 }
 
 uint32_t MapUpdateEncoder::representative_hash(size_t hash) noexcept {
@@ -843,7 +849,7 @@ size_t MapUpdateEncoder::representative_slot(const RepresentativeShard &shard,
     while (shard.hashes[index]) {
         if (shard.hashes[index] == hash) {
             Record reconstructed;
-            if (grid_center(shard.originals[index], int32_t(grid_mm), reconstructed,
+            if (grid_center(stored_points[shard.point_ids[index]].key, int32_t(grid_mm), reconstructed,
                             uses_bcc(packing)) &&
                 reconstructed == center)
                 break;
@@ -857,21 +863,21 @@ void MapUpdateEncoder::reserve_representatives(RepresentativeShard &shard,
                                                 size_t count) {
     const auto capacity = table_capacity(shard.hashes.size(),
                                          std::min(shard.hashes.max_size(),
-                                                  shard.originals.max_size()), count);
+                                                  shard.point_ids.max_size()), count);
     if (capacity == shard.hashes.size())
         return;
     std::vector<uint32_t> hashes(capacity);
-    std::vector<Record> originals(capacity);
+    std::vector<PointId> points(capacity);
     for (size_t old = 0; old < shard.hashes.size(); ++old) {
         const auto hash = shard.hashes[old];
         if (hash) {
             const auto index = free_slot(hashes, hash);
             hashes[index] = hash;
-            originals[index] = shard.originals[old];
+            points[index] = shard.point_ids[old];
         }
     }
     shard.hashes.swap(hashes);
-    shard.originals.swap(originals);
+    shard.point_ids.swap(points);
 }
 
 void MapUpdateEncoder::erase_representative(const Record &center) noexcept {
@@ -888,7 +894,7 @@ void MapUpdateEncoder::erase_representative(const Record &center) noexcept {
         // Close only holes on the next key's probe path, including wraparound.
         if (((hole - home) & mask) < ((next - home) & mask)) {
             shard.hashes[hole] = shard.hashes[next];
-            shard.originals[hole] = shard.originals[next];
+            shard.point_ids[hole] = shard.point_ids[next];
             hole = next;
         }
     }
@@ -903,44 +909,49 @@ Bytes MapUpdateEncoder::encode(Block block) {
           "expected packed XYZ+tag or Livox records");
     const size_t tag_offset = block.stride == 19 ? 17 : 12;
     Shard pending;
+    std::vector<StoredPoint> pending_points;
     std::array<size_t, 1 << shard_bits> additional{};
-    std::unordered_map<Record, Record, Hash> new_representatives;
+    std::unordered_map<Record, PointId, Hash> new_representatives;
     std::vector<Record> resolved;
     Bytes updates, exceptions;
     auto append = [](Bytes &out, const Record &point) {
         out.insert(out.end(), point.begin(), point.end());
     };
-    auto contains = [](const Shard &shard, const Record &point, size_t hash) {
-        const auto &records = shard.records;
-        return !records.empty() && records[slot(records, point, hash)] == point;
+    auto contains = [](const auto &pool, const Shard &shard, const Record &point, size_t hash) {
+        const auto &table = shard.point_ids;
+        return !table.empty() && table[slot(pool, table, point, hash)] != no_point;
     };
     for (size_t pos = 0; pos < block.records.size(); pos += block.stride) {
         auto row = block.records.subspan(pos, block.stride);
         Record original;
         std::copy_n(row.begin(), 12, original.begin());
         original[12] = row[tag_offset];
-        auto key = original;
+        StoredPoint stored{original};
+        auto &key = stored.key;
         for (size_t axis = 0; axis < 12; axis += 4) {
             auto bits = read32(row, axis);
             check(std::isfinite(std::bit_cast<float>(bits)),
                   "nonfinite XYZ in map input");
             // +0 and -0 denote the same position; transmit the first sample.
-            if (bits == 0x80000000u)
+            if (bits == 0x80000000u) {
                 key[axis + 3] = 0;
+                stored.negative_zero_axes |= 1u << (axis / 4);
+            }
         }
         const auto hash = Hash{}(key);
         const auto index = shard_index(hash);
-        if (contains(seen[index], key, hash))
+        if (contains(stored_points, seen[index], key, hash))
             continue;
-        const auto capacity = pending.records.size();
-        auto entry = capacity ? slot(pending.records, key, hash) : 0;
-        if (capacity && pending.records[entry] == key)
+        const auto capacity = pending.point_ids.size();
+        auto entry = capacity ? slot(pending_points, pending.point_ids, key, hash) : 0;
+        if (capacity && pending.point_ids[entry] != no_point)
             continue;
-        reserve_points(pending, pending.count + 1);
-        if (pending.records.size() != capacity)
-            entry = slot(pending.records, key, hash);
-        pending.records[entry] = key;
-        ++pending.count;
+        reserve_points(pending, pending_points, pending_points.size() + 1);
+        if (pending.point_ids.size() != capacity)
+            entry = slot(pending_points, pending.point_ids, key, hash);
+        const auto pending_id = static_cast<PointId>(pending_points.size());
+        pending_points.push_back(stored);
+        pending.point_ids[entry] = pending_id;
         ++additional[index];
         if (!grid_mm) {
             append(updates, original);
@@ -956,35 +967,38 @@ Bytes MapUpdateEncoder::encode(Block block) {
         const auto full_hash = Hash{}(center);
         const auto center_hash = representative_hash(full_hash);
         const auto &shard = representatives[representative_shard(center_hash)];
-        const Record *previous = nullptr;
+        PointId previous = no_point;
         if (!shard.hashes.empty()) {
             const auto index = representative_slot(shard, center, center_hash);
             if (shard.hashes[index])
-                previous = &shard.originals[index];
+                previous = shard.point_ids[index];
         }
         if (key == center) {
             // The center may have been used for an earlier point. Emit that
             // point's original position so the map now contains both positions.
             if (current != new_representatives.end()) {
-                append(exceptions, current->second);
+                append(exceptions, pending_points[current->second].original());
                 new_representatives.erase(current);
-            } else if (previous) {
-                append(exceptions, *previous);
+            } else if (previous != no_point) {
+                append(exceptions, stored_points[previous].original());
                 resolved.push_back(center);
             } else {
                 append(updates, center);
             }
-        } else if (current != new_representatives.end() || previous ||
-                   contains(pending, center, full_hash) ||
-                   contains(seen[shard_index(full_hash)], center, full_hash)) {
+        } else if (current != new_representatives.end() || previous != no_point ||
+                   contains(pending_points, pending, center, full_hash) ||
+                   contains(stored_points, seen[shard_index(full_hash)], center, full_hash)) {
             append(exceptions, original);
         } else {
-            new_representatives.emplace(center, original);
+            new_representatives.emplace(center, pending_id);
             append(updates, center);
         }
     }
-    if (!pending.count)
+    if (pending_points.empty())
         return {};
+    const auto first = stored_points.size();
+    if (pending_points.size() > no_point - first)
+        throw std::length_error("map key index capacity overflow");
 
     // Publish the new keys only after successful validation and compression.
     Bytes frame;
@@ -997,9 +1011,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
     // Independent shards avoid temporarily doubling the whole table on growth.
     for (size_t index = 0; index < seen.size(); ++index) {
         auto &shard = seen[index];
-        if (shard.records.empty())
-            shard.count = 0;
-        reserve_points(shard, shard.count + additional[index]);
+        reserve_points(shard, stored_points, shard.count + additional[index]);
     }
     if (!new_representatives.empty()) {
         std::array<size_t, 1 << shard_bits> counts{};
@@ -1012,20 +1024,22 @@ Bytes MapUpdateEncoder::encode(Block block) {
             reserve_representatives(shard, shard.count + counts[i]);
         }
     }
-    for (const auto &point : pending.records) {
-        if (empty_map_key(point))
-            continue;
-        const auto hash = Hash{}(point);
+    stored_points.resize(first + pending_points.size());
+    for (size_t i = 0; i < pending_points.size(); ++i) {
+        const auto id = static_cast<PointId>(first + i);
+        const auto &point = pending_points[i];
+        const auto hash = Hash{}(point.key);
         auto &shard = seen[shard_index(hash)];
-        shard.records[slot(shard.records, point, hash)] = point;
+        stored_points[id] = point;
+        shard.point_ids[slot(stored_points, shard.point_ids, point.key, hash)] = id;
         ++shard.count;
     }
-    for (const auto &[center, original] : new_representatives) {
+    for (const auto &[center, pending_id] : new_representatives) {
         const auto hash = representative_hash(Hash{}(center));
         auto &shard = representatives[representative_shard(hash)];
         const auto index = free_slot(shard.hashes, hash);
         shard.hashes[index] = hash;
-        shard.originals[index] = original;
+        shard.point_ids[index] = static_cast<PointId>(first + pending_id);
         ++shard.count;
     }
     for (const auto &center : resolved)
