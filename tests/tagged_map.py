@@ -308,6 +308,23 @@ def check_bcc_compact_exceptions():
     assert fallback[4] == 8
     assert subprocess.check_output(decode, input=fallback + compact) == independent + output
 
+    # When all exceptions have fractional coordinates, there is no integer
+    # layer. Spatial ordering still lets the original fallback carry less data.
+    centers = [(x * .014, y * .014, 0.0, 7) for x in range(-10, 10) for y in range(-3, 3)]
+    fractional = [(x + dx * .00037, y + dy * .00041, dz * .00043, tag)
+                  for x, y, _, tag in centers
+                  for dx, dy, dz in rng.sample(offsets, 24)
+                  if (dx, dy, dz) != (0, 0, 0)]
+    rng.shuffle(fractional)
+    data = tagged([*centers, *fractional, signed_zero])
+    layout = ['13', str(len(centers) + len(fractional) + 1), '14']
+    baseline = subprocess.check_output([STREAM, 'encode', 'map-bcc', *layout], input=data)
+    compact = subprocess.check_output([STREAM, 'encode', 'map-bcc-compact', *layout], input=data)
+    assert baseline[4] == compact[4] == 8 and len(compact) < len(baseline)
+    output = subprocess.check_output(decode, input=compact)
+    assert records(output) == records(subprocess.check_output(decode, input=baseline))
+    assert XYZ_TAG.pack(*signed_zero) in records(output)
+
 
 def check_signed_zero_representative():
     first = (-0.0, 0.002, -0.0, 3)

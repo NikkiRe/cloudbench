@@ -531,6 +531,7 @@ bool grid_center(View point, int32_t step, std::span<uint8_t> center, bool bcc) 
 }
 
 constexpr size_t exact_morton_prefix_size = 8;
+constexpr size_t float_order_min_points = 128;
 
 bool uses_bcc(MapPacking packing) {
     return packing == MapPacking::morton_bcc || packing == MapPacking::morton_bcc_compact;
@@ -556,9 +557,44 @@ Bytes pack_rounded_subframes(View centers, View exceptions, uint32_t step,
     return make_frame(payload, rounded_map, false, map_stride, count, count);
 }
 
-// Append a millimeter Morton lane and a separate byte-exact float lane.
-// The float lane also preserves coordinates such as negative zero.
-Bytes compress_split_exceptions(Bytes &prefix, View records) {
+Bytes compress_exact_tail(Bytes &prefix, View records) {
+    const auto prefix_size = prefix.size();
+    const auto exact = transform(records, map_stride, false);
+    prefix.insert(prefix.end(), exact.begin(), exact.end());
+    auto payload = compress(prefix, 1);
+    prefix.resize(prefix_size);
+    return payload;
+}
+
+Bytes compress_ordered_floats(Bytes &prefix, View records) {
+    if (records.size() < float_order_min_points * map_stride)
+        return {};
+    std::vector<std::pair<uint64_t, uint32_t>> order;
+    order.reserve(records.size() / map_stride);
+    for (size_t pos = 0; pos < records.size(); pos += map_stride) {
+        uint64_t key = 0;
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const auto bits = read32(records, pos + 4 * axis);
+            // Map IEEE-754 values to monotonic unsigned keys, then interleave
+            // the top 21 bits per axis. The records keep all original bits.
+            const auto sortable = bits ^ ((0u - (bits >> 31)) | zero_return);
+            key |= spread_bits(sortable >> 11) << axis;
+        }
+        order.emplace_back(key, static_cast<uint32_t>(pos));
+    }
+    std::ranges::sort(order);
+    Bytes ordered;
+    ordered.reserve(records.size());
+    for (const auto &[key, pos] : order) {
+        const auto row = records.subspan(pos, map_stride);
+        ordered.insert(ordered.end(), row.begin(), row.end());
+    }
+    return compress_exact_tail(prefix, ordered);
+}
+
+// Try a millimeter Morton lane and keep arbitrary floats in a byte-exact lane.
+// If no point matches the millimeter grid, the float lane can still be sorted.
+Bytes compress_split_exceptions(Bytes &prefix, View records, Bytes &fallback) {
     if (records.empty())
         return {};
     auto millimeter = morton_data(records, 1);
@@ -574,7 +610,13 @@ Bytes compress_split_exceptions(Bytes &prefix, View records) {
             auto &lane = exact ? integer_points : floating;
             lane.insert(lane.end(), row.begin(), row.end());
         }
-        if (floating.empty() || integer_points.empty())
+        if (integer_points.empty()) {
+            auto ordered = compress_ordered_floats(prefix, records);
+            if (!ordered.empty() && ordered.size() < fallback.size())
+                fallback = std::move(ordered);
+            return {};
+        }
+        if (floating.empty())
             return {};
         millimeter = morton_data(integer_points, 1);
         if (millimeter.empty())
@@ -584,9 +626,11 @@ Bytes compress_split_exceptions(Bytes &prefix, View records) {
     append32(prefix, millimeter_count);
     append32(prefix, millimeter.size());
     prefix.insert(prefix.end(), millimeter.begin(), millimeter.end());
-    const auto exact = transform(floating, map_stride, false);
-    prefix.insert(prefix.end(), exact.begin(), exact.end());
-    return compress(prefix, 1);
+    auto payload = compress_exact_tail(prefix, floating);
+    auto ordered = compress_ordered_floats(prefix, floating);
+    if (!ordered.empty() && ordered.size() < payload.size())
+        return ordered;
+    return payload;
 }
 
 Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking packing) {
@@ -614,14 +658,9 @@ Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking 
     append32(data, grid.empty() ? 0 : centers.size() / map_stride);
     append32(data, grid.size());
     data.insert(data.end(), grid.begin(), grid.end());
-    {
-        const auto exact = transform(remainder, map_stride, false);
-        data.insert(data.end(), exact.begin(), exact.end());
-    }
-    auto payload = compress(data, 1);
+    auto payload = compress_exact_tail(data, remainder);
     if (packing == MapPacking::morton_bcc_compact) {
-        data.resize(compact_rounded_prefix_size + grid.size());
-        auto split = compress_split_exceptions(data, remainder);
+        auto split = compress_split_exceptions(data, remainder, payload);
         if (!split.empty() && split.size() < payload.size())
             return make_frame(split, bcc_exceptions_map, false, map_stride, count, count);
     }
