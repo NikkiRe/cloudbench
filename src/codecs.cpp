@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -38,11 +39,35 @@ size_t zcheck(size_t value) {
         throw std::runtime_error(ZSTD_getErrorName(value));
     return value;
 }
+constexpr size_t zstd_context_reuse_limit = 64 * 1024;
+
 Bytes compress(View data, int level) {
     Bytes out(ZSTD_compressBound(data.size()));
-    out.resize(zcheck(ZSTD_compress(out.data(), out.size(), data.data(),
-                                   data.size(), level)));
+    if (data.size() <= zstd_context_reuse_limit) {
+        // A stream can produce thousands of small frames per second. Reuse
+        // the workspace per thread while keeping large allocations transient.
+        thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(
+            ZSTD_createCCtx(), ZSTD_freeCCtx);
+        if (!context)
+            throw std::bad_alloc();
+        out.resize(zcheck(ZSTD_compressCCtx(context.get(), out.data(), out.size(),
+                                           data.data(), data.size(), level)));
+    } else {
+        out.resize(zcheck(ZSTD_compress(out.data(), out.size(), data.data(),
+                                       data.size(), level)));
+    }
     return out;
+}
+
+size_t decompress(View payload, std::span<uint8_t> out) {
+    if (out.size() > zstd_context_reuse_limit)
+        return zcheck(ZSTD_decompress(out.data(), out.size(), payload.data(), payload.size()));
+    thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(
+        ZSTD_createDCtx(), ZSTD_freeDCtx);
+    if (!context)
+        throw std::bad_alloc();
+    return zcheck(ZSTD_decompressDCtx(context.get(), out.data(), out.size(),
+                                     payload.data(), payload.size()));
 }
 Bytes make_frame(View payload, Method method, bool grid, unsigned stride,
                  unsigned input, unsigned kept) {
@@ -356,9 +381,7 @@ Bytes expand(View payload, size_t minimum, size_t maximum) {
     const auto size = ZSTD_getFrameContentSize(payload.data(), payload.size());
     check(size >= minimum && size <= maximum, "invalid map payload size");
     Bytes data(size);
-    check(zcheck(ZSTD_decompress(data.data(), data.size(), payload.data(),
-                                 payload.size())) == size,
-          "decoded map length mismatch");
+    check(decompress(payload, data) == size, "decoded map length mismatch");
     return data;
 }
 
@@ -424,9 +447,7 @@ Decoded unpack(View frame, Method method) {
         check(zcheck(ZSTD_findFrameCompressedSize(
                   payload.data(), payload.size())) == payload.size(),
               "extra payload");
-        check(zcheck(ZSTD_decompress(data.data(), size, payload.data(),
-                                     payload.size())) == size,
-              "decoded length mismatch");
+        check(decompress(payload, data) == size, "decoded length mismatch");
         if (!frame[5] &&
             (method == delta || method == dedup || method == millimeter))
             data = transform(data, stride, true);
