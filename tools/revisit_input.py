@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 COUNT = struct.Struct('<I')
+MAX_MAP_POINTS = 64 * 1024**2 // 13
 
 
 def scan_counts(path):
@@ -62,6 +63,23 @@ def read_frame_event(stream, previous_end, observations, with_scan=False):
     if not previous_end <= first < end <= observations:
         raise ValueError(f'invalid encoder observation range {first}..{end}')
     return first, end, scan[0] if with_scan else None
+
+
+def read_scan_event(stream, previous_end, previous_scan, ends):
+    first, end, scan = read_frame_event(stream, previous_end, ends[-1], with_scan=True)
+    if not previous_scan < scan <= len(ends) or ends[scan - 1] != end:
+        raise ValueError(f'frame event disagrees with scan boundary {scan}')
+    return first, end, scan
+
+
+def frame_scan_times(ends, ready, first, scan):
+    """The ready times of nonempty input scans covered by this update."""
+    start = bisect_right(ends, first)
+    previous = ends[start - 1] if start else 0
+    for index in range(start, scan):
+        if ends[index] > previous:
+            yield ready[index]
+        previous = ends[index]
 
 
 def write_scans(capture, counts, stride, output):

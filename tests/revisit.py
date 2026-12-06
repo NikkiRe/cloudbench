@@ -204,6 +204,14 @@ assert decode(early.stdout) == decode(normal.stdout) == set(points(0, *range(2, 
 assert subprocess.run([*startup_command, '--first-frame-scans=4'], input=startup,
                       capture_output=True).returncode
 
+variable = framed([points(0, 1), points(2, 3), [], points(4), points(5, 6), points(7)])
+point_flush = subprocess.run([revisit, '13', '0', '0', '6', '--flush-points=3', '--frame-events=scan'],
+                             input=variable, capture_output=True, check=True)
+assert point_flush.stderr.splitlines() == [b'frame 0 4 2', b'frame 4 7 5', b'frame 7 8 6']
+assert decode(point_flush.stdout) == set(points(*range(8)))
+assert subprocess.run([revisit, '13', '0', '0', '6', '--flush-points=4294967295'], input=variable,
+                      capture_output=True).returncode
+
 with tempfile.TemporaryDirectory() as work:
     directory = Path(work)
     (directory / 'capture').write_bytes(b''.join(
@@ -261,6 +269,17 @@ with tempfile.TemporaryDirectory() as work:
     assert first['first_frame_scans'] == '1' and first['wire_frames'] == '2'
     assert 0 < float(first['modeled_first_frame_ms']) < 20
     assert 50 <= float(rows['3', '2']['modeled_first_frame_ms']) < 60
+    point_sweep = subprocess.run(
+        [*command, '--radius-mm', '3', '--scans-per-frame', '3', '--flush-points', '0', '1',
+         '--timestamp-field', 'timebase', '--max-scan-ready-p95-ms', '30', '--recommend'],
+        text=True, capture_output=True, check=True)
+    fixed, early = list(csv.DictReader(point_sweep.stdout.splitlines()))
+    assert (fixed['flush_points'], fixed['wire_frames'], early['flush_points'], early['wire_frames']) == (
+        '0', '1', '1', '2')
+    assert 100 <= float(fixed['modeled_scan_ready_p95_ms']) < 110
+    assert 0 < float(early['modeled_scan_ready_p95_ms']) < 20
+    assert fixed['within_limits'] == '0' and early['within_limits'] == '1'
+    assert json.loads(point_sweep.stderr.split('recommended profile ', 1)[1])['flush_points'] == 1
     rejected = subprocess.run([*timeline, '--channel-mbps', '0.00001'],
                               capture_output=True, text=True)
     assert rejected.returncode == 1 and 'modeled bitrate' in rejected.stderr

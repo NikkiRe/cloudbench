@@ -8,6 +8,7 @@ import queue
 import socket
 import subprocess
 import time
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,8 +16,8 @@ from threading import Event
 
 from map_replay import add_network_options, validate_network_options, wait_with_peak_rss
 from map_soak import TcpPacer, read_map_frame
-from revisit_input import (COUNT, capture_timing, counts_from_metadata,
-                           read_frame_event, validate_capture_size)
+from revisit_input import (COUNT, MAX_MAP_POINTS, capture_timing, counts_from_metadata,
+                           frame_scan_times, read_frame_event, validate_capture_size)
 
 
 def feed_capture(args, counts, ready, output, start, stop):
@@ -38,13 +39,15 @@ def feed_capture(args, counts, ready, output, start, stop):
     return max_lateness
 
 
-def receive_map(source, output, expected, start, first_at):
+def receive_map(source, output, expected, start, timing):
+    ends, ready, first_at = timing
     samples = []
+    scan_samples = []
     first_delivery = last_delivery = start
     received = 0
     with output.open('wb') as target:
         while (item := expected.get()) is not None:
-            first, count = item
+            first, scan, count = item
             remaining = 13 * count
             while remaining:
                 data = source.read(min(remaining, 1 << 20))
@@ -55,18 +58,23 @@ def receive_map(source, output, expected, start, first_at):
             last_delivery = time.monotonic()
             if not samples:
                 first_delivery = last_delivery
-            samples.append(last_delivery - start - first_at(first))
+            elapsed = last_delivery - start
+            samples.append(elapsed - first_at(first))
+            scan_samples.extend(elapsed - at for at in frame_scan_times(ends, ready, first, scan))
             received += count
         if source.read(1):
             raise ValueError('decoder returned extra map records')
-    return received, samples, first_delivery, last_delivery
+    return received, samples, scan_samples, first_delivery, last_delivery
 
 
-def replay(args, counts, ready, first_at, restored):
+def replay(args, counts, timing, restored):
+    ends, ready, _ = timing
     encode = [args.cloudrevisit, str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), str(args.flush_ms), '--frame-events']
     if args.first_frame_scans is not None:
         encode.append(f'--first-frame-scans={args.first_frame_scans}')
+    if args.flush_points:
+        encode.append(f'--flush-points={args.flush_points}')
     if args.align or args.align_yaw:
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
@@ -74,7 +82,7 @@ def replay(args, counts, ready, first_at, restored):
     if args.bcc:
         encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
     decode = [args.cloudstream, 'decode', 'map']
-    total = sum(counts)
+    total = ends[-1]
     source_duration = ready[-1]
     basis = 'first_point' if args.rate is not None else 'first_scan'
     expected = queue.SimpleQueue()
@@ -93,13 +101,15 @@ def replay(args, counts, ready, first_at, restored):
                 start = time.monotonic()
                 pacer = TcpPacer(args.channel_mbps * 1e6, args.mss, args.packet_overhead_bytes)
                 feeding = pool.submit(feed_capture, args, counts, ready, sender.stdin, start, stop)
-                receiving = pool.submit(receive_map, receiver.stdout, restored, expected, start,
-                                        first_at)
+                receiving = pool.submit(receive_map, receiver.stdout, restored, expected, start, timing)
                 try:
                     while (update := read_map_frame(sender.stdout)) is not None:
                         frame, count = update
                         first, last_end, _ = read_frame_event(sender.stderr, last_end, total)
-                        expected.put((first, count))
+                        last_scan = bisect_left(ends, last_end)
+                        if ends[last_scan] != last_end:
+                            raise ValueError(f'frame event ends inside scan {last_scan + 1}')
+                        expected.put((first, last_scan + 1, count))
                         network_bytes += pacer.send(outbound, frame, include_ack=True)
                         app_bytes += len(frame)
                         frames += 1
@@ -113,7 +123,7 @@ def replay(args, counts, ready, first_at, restored):
                     if sender.returncode:
                         raise ValueError(diagnostic or 'encoder failed')
                     lateness = feeding.result(timeout=15)
-                    received, lags, first_delivery, last_delivery = receiving.result(timeout=15)
+                    received, lags, scan_lags, first_delivery, last_delivery = receiving.result(timeout=15)
                     receiver_rss = wait_with_peak_rss(receiver, timeout=15)
                     if receiver.returncode:
                         raise ValueError('decoder failed')
@@ -133,7 +143,7 @@ def replay(args, counts, ready, first_at, restored):
         'bcc_compact': args.bcc_compact,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
-        'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms,
+        'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
         'first_frame_scans': args.first_frame_scans, 'first_frame_ms': 1000 * (first_delivery - start),
         'input_rate': args.rate, 'timestamp_field': args.timestamp_field,
         'input_duration_s': source_duration, 'channel_mbps': args.channel_mbps, 'frames': frames,
@@ -142,6 +152,7 @@ def replay(args, counts, ready, first_at, restored):
         'offered_network_mbps': 8 * network_bytes / source_duration / 1e6,
         f'p95_from_{basis}_ms': 1000 * sorted(lags)[math.ceil(0.95 * len(lags)) - 1],
         f'max_from_{basis}_ms': 1000 * max(lags),
+        'p95_from_scan_ready_ms': 1000 * sorted(scan_lags)[math.ceil(0.95 * len(scan_lags)) - 1],
         'drain_ms': 1000 * max(0, elapsed - source_duration),
         'max_input_lateness_ms': 1000 * lateness,
         'peak_sender_rss_kib': sender_rss, 'peak_receiver_rss_kib': receiver_rss,
@@ -186,6 +197,8 @@ def main():
     parser.add_argument('--first-frame-scans', type=int,
                         help='send the first update after this many scans, then finish the usual group')
     parser.add_argument('--flush-ms', type=int, default=22)
+    parser.add_argument('--flush-points', type=int, default=0,
+                        help='send after accumulating this many pending points; zero disables')
     parser.add_argument('--align', action='store_true')
     parser.add_argument('--align-yaw', action='store_true',
                         help='also fit a small rotation around Z')
@@ -196,6 +209,8 @@ def main():
     parser.add_argument('--tolerance-m', type=float, default=0.0)
     parser.add_argument('--max-collision-fraction', type=float)
     parser.add_argument('--max-p95-ms', type=float)
+    parser.add_argument('--max-scan-ready-p95-ms', type=float,
+                        help='fail above this P95 from scan readiness to delivery')
     parser.add_argument('--max-drain-ms', type=float)
     parser.add_argument('--max-rss-mib', type=float, help='maximum peak RSS for either live codec')
     parser.add_argument('--require-channel-fit', action='store_true',
@@ -213,6 +228,8 @@ def main():
         parser.error('a body-centered grid requires a positive even grid edge')
     if not 1 <= args.scans_per_frame < 2**32 or not 0 <= args.flush_ms < 2**32:
         parser.error('invalid scan group size or flush interval')
+    if not 0 <= args.flush_points <= MAX_MAP_POINTS:
+        parser.error('flush-points must fit in a map update')
     if args.first_frame_scans is not None and not 1 <= args.first_frame_scans < args.scans_per_frame:
         parser.error('first-frame-scans must be positive and smaller than scans-per-frame')
     if args.align_range_mm is not None and not 1 <= args.radius_mm <= args.align_range_mm < 2**32:
@@ -228,6 +245,7 @@ def main():
         parser.error('reference options require --fused-reference')
     basis = 'first_point' if args.rate is not None else 'first_scan'
     limits = {f'p95_from_{basis}_ms': args.max_p95_ms, 'drain_ms': args.max_drain_ms,
+              'p95_from_scan_ready_ms': args.max_scan_ready_p95_ms,
               'offered_network_mbps': args.channel_mbps if args.require_channel_fit else None}
     if any(limit is not None and (not math.isfinite(limit) or limit < 0) for limit in limits.values()):
         parser.error('time limits must be finite and nonnegative')
@@ -239,14 +257,14 @@ def main():
         metadata = json.loads(args.scan_metadata.read_text())
         counts = counts_from_metadata(metadata, args.scan_metadata)
         validate_capture_size(args.capture.stat().st_size, counts, args.stride)
-        _, ready, first_at = capture_timing(counts, args.rate, args.timestamp_field, metadata)
+        timing = capture_timing(counts, args.rate, args.timestamp_field, metadata)
         if args.fused_reference:
             size = args.fused_reference.stat().st_size
             if not size or size % args.reference_stride:
                 raise ValueError('fused-reference must contain complete tagged records')
         with TemporaryDirectory(prefix='cloudbench-tcp-') as work:
             restored = Path(work) / 'map.xyz13'
-            result = replay(args, counts, ready, first_at, restored)
+            result = replay(args, counts, timing, restored)
             if args.max_rss_mib is not None:
                 for role in ('sender', 'receiver'):
                     peak = result[f'peak_{role}_rss_kib']

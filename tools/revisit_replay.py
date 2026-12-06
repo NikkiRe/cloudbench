@@ -16,7 +16,8 @@ from tempfile import TemporaryDirectory
 from map_quality import XYZ_TAG, compare, load_points
 from map_replay import (FUSED_FIELDS, HEADER, PACKET_OVERHEAD, TCP_MSS, add_network_options,
                         run_file_codec, tcp_wire_bytes, validate_network_options)
-from revisit_input import capture_timing, counts_from_metadata, read_frame_event, write_scans
+from revisit_input import (MAX_MAP_POINTS, capture_timing, counts_from_metadata, frame_scan_times,
+                           read_scan_event, write_scans)
 
 
 def wire_metrics(path, mss=TCP_MSS, packet_overhead=PACKET_OVERHEAD, inspect_frame=None):
@@ -51,16 +52,16 @@ def simulate_queue(wire, events_path, timing, args):
     departure = 0.0
     first_departure = 0.0
     lags = []
+    scan_lags = []
     with events_path.open('rb') as events:
         def append_frame(wire_bytes):
             nonlocal last_end, last_scan, departure, first_departure
-            first, end, scan = read_frame_event(events, last_end, ends[-1], with_scan=True)
-            if not last_scan < scan <= len(ends) or ends[scan - 1] != end:
-                raise ValueError(f'frame event disagrees with scan boundary {scan}')
+            first, end, scan = read_scan_event(events, last_end, last_scan, ends)
             departure = max(departure, ready[scan - 1]) + 8 * wire_bytes / (args.channel_mbps * 1e6)
             if not lags:
                 first_departure = departure
             lags.append(1000 * (departure - first_at(first)))
+            scan_lags.extend(1000 * (departure - at) for at in frame_scan_times(ends, ready, first, scan))
             last_end, last_scan = end, scan
 
         totals = wire_metrics(wire, args.mss, args.packet_overhead_bytes, append_frame)
@@ -68,13 +69,16 @@ def simulate_queue(wire, events_path, timing, args):
             raise ValueError('frame event count disagrees with the encoded stream')
     p95 = sorted(lags)[math.ceil(0.95 * len(lags)) - 1]
     drain = 1000 * max(0.0, departure - ready[-1])
-    return totals, p95, drain, 1000 * first_departure
+    scan_p95 = sorted(scan_lags)[math.ceil(0.95 * len(scan_lags)) - 1]
+    return totals, p95, drain, 1000 * first_departure, scan_p95
 
 
-def replay(args, framed, wire, restored, radius, grid, group, events_path):
+def replay(args, framed, wire, restored, radius, grid, group, flush_points, events_path):
     encode = [args.cloudrevisit.resolve(), str(args.stride), str(radius), str(grid), str(group)]
     if args.first_frame_scans is not None:
         encode.append(f'--first-frame-scans={args.first_frame_scans}')
+    if flush_points:
+        encode.append(f'--flush-points={flush_points}')
     if radius and (args.align or args.align_yaw):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm and radius:
@@ -142,19 +146,21 @@ def measure(args, counts, work, scorer, reference, timing):
     if timing:
         header += ['input_rate', 'modeled_network_mbps', 'input_duration_s', 'timestamp_field',
                    'channel_mbps', 'modeled_p95_ms', 'modeled_drain_ms',
-                   'encode_elapsed_over_input', 'decode_elapsed_over_input', 'modeled_first_frame_ms']
+                   'encode_elapsed_over_input', 'decode_elapsed_over_input', 'modeled_first_frame_ms',
+                   'modeled_scan_ready_p95_ms']
     header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw',
-               'first_frame_scans']
+               'first_frame_scans', 'flush_points']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
     recommended = None
-    for radius, grid, group in product(args.radius_mm, args.grid_mm, args.scans_per_frame):
+    for radius, grid, group, flush_points in product(args.radius_mm, args.grid_mm,
+                                                    args.scans_per_frame, args.flush_points):
         previous_failures = len(failed)
         encoded, decoded, send_rss, recv_rss = replay(args, framed, wire, restored,
-                                                      radius, grid, group, events_path)
+                                                      radius, grid, group, flush_points, events_path)
         if timing:
-            totals, p95, drain, first_frame_ms = simulate_queue(wire, events_path, timing, args)
+            totals, p95, drain, first_frame_ms, scan_p95 = simulate_queue(wire, events_path, timing, args)
         else:
             totals = wire_metrics(wire, args.mss, args.packet_overhead_bytes)
         points, network, frames, app = totals
@@ -168,7 +174,7 @@ def measure(args, counts, work, scorer, reference, timing):
                int(alignment), alignment_range, points, frames,
                app, network, bits, bits * 0.06, bits, observed / encoded / 1e6,
                points / decoded / 1e6]
-        setting = f'(grid {grid} mm, {group} scans/frame)'
+        setting = f'(grid {grid} mm, {group} scans/frame, flush points {flush_points})'
         if args.measure_rss:
             row += [send_rss, recv_rss]
         if args.max_rss_mib is not None:
@@ -199,12 +205,13 @@ def measure(args, counts, work, scorer, reference, timing):
             for label, value, maximum, unit in (
                     ('modeled bitrate', rate, limit, 'Mbit/s'),
                     ('modeled P95', p95, args.max_p95_ms, 'ms'),
+                    ('modeled scan-ready P95', scan_p95, args.max_scan_ready_p95_ms, 'ms'),
                     ('modeled drain', drain, args.max_drain_ms, 'ms')):
                 if maximum is not None and value > maximum:
                     failed.append(f'radius {radius} mm: {label} {value:.6g} {unit} exceeds '
                                   f'{maximum:g} {unit} {setting}')
             row += [input_rate, rate, input_seconds, args.timestamp_field, args.channel_mbps, p95, drain,
-                    encoded / input_seconds, decoded / input_seconds, first_frame_ms]
+                    encoded / input_seconds, decoded / input_seconds, first_frame_ms, scan_p95]
         passed = len(failed) == previous_failures
         if args.recommend and passed:
             rank = (p95, collisions if collisions is not None else 0, rate)
@@ -212,16 +219,18 @@ def measure(args, counts, work, scorer, reference, timing):
                 recommended = rank, {
                     'radius_mm': radius, 'grid_mm': grid, 'scans_per_frame': group,
                     'first_frame_scans': args.first_frame_scans,
+                    'flush_points': flush_points,
                     'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
                     'modeled_first_frame_ms': first_frame_ms,
+                    'modeled_scan_ready_p95_ms': scan_p95,
                     'encode_elapsed_over_input': encoded / input_seconds,
                     'decode_elapsed_over_input': decoded / input_seconds,
                     'collision_fraction': collisions,
                 }
         row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
-                int(passed), int(yaw), args.first_frame_scans]
+                int(passed), int(yaw), args.first_frame_scans, flush_points]
         writer.writerow(row)
         sys.stdout.flush()
     return failed, recommended
@@ -244,6 +253,8 @@ def main():
                         help='one or more counts of scans to group in a wire frame')
     parser.add_argument('--first-frame-scans', type=int,
                         help='send the first update after this many scans, then finish the usual group')
+    parser.add_argument('--flush-points', nargs='+', type=int, default=[0],
+                        help='send after accumulating this many pending points; zero disables')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
     parser.add_argument('--align-yaw', action='store_true',
                         help='also fit a small rotation around Z when radius is positive')
@@ -265,6 +276,8 @@ def main():
     parser.add_argument('--max-network-mbps', type=float,
                         help='fail above this modeled average bitrate')
     parser.add_argument('--max-p95-ms', type=float, help='fail above this modeled P95 delivery time')
+    parser.add_argument('--max-scan-ready-p95-ms', type=float,
+                        help='fail above this modeled P95 from scan readiness to delivery')
     parser.add_argument('--max-drain-ms', type=float, help='fail above this modeled end-of-input drain time')
     parser.add_argument('--require-codec-fit', action='store_true',
                         help='require each measured codec to finish within the capture duration')
@@ -284,6 +297,8 @@ def main():
         parser.error('scans-per-frame must be a positive unsigned 32-bit integer')
     if args.first_frame_scans is not None and not 1 <= args.first_frame_scans < min(args.scans_per_frame):
         parser.error('first-frame-scans must be positive and smaller than each scans-per-frame')
+    if any(not 0 <= points <= MAX_MAP_POINTS for points in args.flush_points):
+        parser.error('each flush-points value must fit in a map update')
     if any(not 0 <= radius < 2**32 for radius in args.radius_mm):
         parser.error('radius-mm must be an unsigned 32-bit integer')
     if args.align_range_mm is not None and not (
@@ -305,11 +320,11 @@ def main():
     if args.max_network_mbps is not None and (
             not math.isfinite(args.max_network_mbps) or args.max_network_mbps <= 0):
         parser.error('max-network-mbps must be finite and positive')
-    if any(limit is not None and (not math.isfinite(limit) or limit < 0)
-           for limit in (args.max_p95_ms, args.max_drain_ms)):
+    time_limits = (args.max_p95_ms, args.max_scan_ready_p95_ms, args.max_drain_ms)
+    if any(limit is not None and (not math.isfinite(limit) or limit < 0) for limit in time_limits):
         parser.error('time limits must be finite and nonnegative')
     if not use_timing and (args.require_codec_fit or args.recommend or any(limit is not None for limit in (
-            args.max_network_mbps, args.max_p95_ms, args.max_drain_ms))):
+            args.max_network_mbps, *time_limits))):
         parser.error('time-based limits and recommendations require --input-rate or --timestamp-field')
     if args.max_rss_mib is not None:
         if not math.isfinite(args.max_rss_mib) or args.max_rss_mib <= 0:
