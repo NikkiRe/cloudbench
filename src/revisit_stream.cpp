@@ -34,7 +34,9 @@ int main(int argc, char **argv) try {
     bool bcc = false;
     bool bcc_compact = false;
     uint32_t alignment_range = 0;
+    uint32_t first_frame_scans = 0;
     constexpr std::string_view range_option = "--align-range-mm=";
+    constexpr std::string_view first_frame_option = "--first-frame-scans=";
     while (argc > 4) {
         const std::string_view option(argv[argc - 1]);
         if (option == "--align" && !align) {
@@ -48,6 +50,10 @@ int main(int argc, char **argv) try {
             bcc = true;
         } else if (option == "--bcc-compact" && !bcc_compact) {
             bcc_compact = true;
+        } else if (option.starts_with(first_frame_option) && !first_frame_scans) {
+            first_frame_scans = parse(option.substr(first_frame_option.size()));
+            if (!first_frame_scans)
+                throw std::invalid_argument("first-frame-scans must be positive");
         } else if (option.starts_with(range_option) && !alignment_range) {
             alignment_range = parse(option.substr(range_option.size()));
             if (!alignment_range)
@@ -60,7 +66,8 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--align|--align-yaw] [--align-range-mm=MM] [--frame-events[=scan]] [--bcc|--bcc-compact]");
+            "[--first-frame-scans=N] [--align|--align-yaw] [--align-range-mm=MM] "
+            "[--frame-events[=scan]] [--bcc|--bcc-compact]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
         throw std::invalid_argument("registered scan stride must be 13 or 19");
@@ -72,6 +79,8 @@ int main(int argc, char **argv) try {
     const auto flush_ms = argc == 6 ? parse(argv[5]) : 0;
     if (!scans_per_frame)
         throw std::invalid_argument("scans per frame must be positive");
+    if (first_frame_scans >= scans_per_frame)
+        throw std::invalid_argument("first-frame-scans must be smaller than scans per frame");
     using Clock = std::chrono::steady_clock;
     std::optional<Clock::time_point> deadline;
     uint32_t queued_scans = 0;
@@ -166,7 +175,11 @@ int main(int argc, char **argv) try {
         }
         observed += count;
         ++completed_scans;
-        if (++queued_scans == scans_per_frame || (deadline && *deadline <= Clock::now()))
+        // Close both parts of the first group so subsequent groups keep their original boundaries.
+        const auto first_group_boundary = first_frame_scans &&
+            (completed_scans == first_frame_scans || completed_scans == scans_per_frame);
+        if (++queued_scans == scans_per_frame || first_group_boundary ||
+            (deadline && *deadline <= Clock::now()))
             flush();
     }
     if (queued_scans)

@@ -78,8 +78,10 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         assert bcc['quality']['received_duplicates'] == 0
         assert bcc['network_bytes'] - bcc['app_bytes'] == 2 * 64 * bcc['frames']
         compact = json.loads(subprocess.check_output(
-            [*paced, '--grid-mm', '14', '--bcc-compact', '--tolerance-m', '0.008'], timeout=5))
+            [*paced, '--grid-mm', '14', '--bcc-compact', '--first-frame-scans', '1',
+             '--tolerance-m', '0.008'], timeout=5))
         assert compact['bcc_compact'] and compact['quality']['matched'] == len(expected)
+        assert compact['first_frame_scans'] == 1 and compact['first_frame_ms'] > 0
         rejected = subprocess.run(paced, capture_output=True, timeout=5, text=True)
         assert rejected.returncode == 1 and 'collision_fraction' in rejected.stderr
         assert json.loads(rejected.stdout)['quality']['missing'] > 0

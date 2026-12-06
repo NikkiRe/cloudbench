@@ -49,14 +49,17 @@ def simulate_queue(wire, events_path, timing, args):
     ends, ready, first_at = timing
     last_end = last_scan = 0
     departure = 0.0
+    first_departure = 0.0
     lags = []
     with events_path.open('rb') as events:
         def append_frame(wire_bytes):
-            nonlocal last_end, last_scan, departure
+            nonlocal last_end, last_scan, departure, first_departure
             first, end, scan = read_frame_event(events, last_end, ends[-1], with_scan=True)
             if not last_scan < scan <= len(ends) or ends[scan - 1] != end:
                 raise ValueError(f'frame event disagrees with scan boundary {scan}')
             departure = max(departure, ready[scan - 1]) + 8 * wire_bytes / (args.channel_mbps * 1e6)
+            if not lags:
+                first_departure = departure
             lags.append(1000 * (departure - first_at(first)))
             last_end, last_scan = end, scan
 
@@ -65,11 +68,13 @@ def simulate_queue(wire, events_path, timing, args):
             raise ValueError('frame event count disagrees with the encoded stream')
     p95 = sorted(lags)[math.ceil(0.95 * len(lags)) - 1]
     drain = 1000 * max(0.0, departure - ready[-1])
-    return totals, p95, drain
+    return totals, p95, drain, 1000 * first_departure
 
 
 def replay(args, framed, wire, restored, radius, grid, group, events_path):
     encode = [args.cloudrevisit.resolve(), str(args.stride), str(radius), str(grid), str(group)]
+    if args.first_frame_scans is not None:
+        encode.append(f'--first-frame-scans={args.first_frame_scans}')
     if radius and (args.align or args.align_yaw):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm and radius:
@@ -137,8 +142,9 @@ def measure(args, counts, work, scorer, reference, timing):
     if timing:
         header += ['input_rate', 'modeled_network_mbps', 'input_duration_s', 'timestamp_field',
                    'channel_mbps', 'modeled_p95_ms', 'modeled_drain_ms',
-                   'encode_elapsed_over_input', 'decode_elapsed_over_input']
-    header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw']
+                   'encode_elapsed_over_input', 'decode_elapsed_over_input', 'modeled_first_frame_ms']
+    header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw',
+               'first_frame_scans']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
@@ -148,7 +154,7 @@ def measure(args, counts, work, scorer, reference, timing):
         encoded, decoded, send_rss, recv_rss = replay(args, framed, wire, restored,
                                                       radius, grid, group, events_path)
         if timing:
-            totals, p95, drain = simulate_queue(wire, events_path, timing, args)
+            totals, p95, drain, first_frame_ms = simulate_queue(wire, events_path, timing, args)
         else:
             totals = wire_metrics(wire, args.mss, args.packet_overhead_bytes)
         points, network, frames, app = totals
@@ -198,22 +204,24 @@ def measure(args, counts, work, scorer, reference, timing):
                     failed.append(f'radius {radius} mm: {label} {value:.6g} {unit} exceeds '
                                   f'{maximum:g} {unit} {setting}')
             row += [input_rate, rate, input_seconds, args.timestamp_field, args.channel_mbps, p95, drain,
-                    encoded / input_seconds, decoded / input_seconds]
+                    encoded / input_seconds, decoded / input_seconds, first_frame_ms]
         passed = len(failed) == previous_failures
         if args.recommend and passed:
             rank = (p95, collisions if collisions is not None else 0, rate)
             if recommended is None or rank < recommended[0]:
                 recommended = rank, {
                     'radius_mm': radius, 'grid_mm': grid, 'scans_per_frame': group,
+                    'first_frame_scans': args.first_frame_scans,
                     'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
+                    'modeled_first_frame_ms': first_frame_ms,
                     'encode_elapsed_over_input': encoded / input_seconds,
                     'decode_elapsed_over_input': decoded / input_seconds,
                     'collision_fraction': collisions,
                 }
         row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
-                int(passed), int(yaw)]
+                int(passed), int(yaw), args.first_frame_scans]
         writer.writerow(row)
         sys.stdout.flush()
     return failed, recommended
@@ -234,6 +242,8 @@ def main():
                         help='use BCC and try a compact exact lane for collision exceptions')
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
                         help='one or more counts of scans to group in a wire frame')
+    parser.add_argument('--first-frame-scans', type=int,
+                        help='send the first update after this many scans, then finish the usual group')
     parser.add_argument('--align', action='store_true', help='fit a translation when radius is positive')
     parser.add_argument('--align-yaw', action='store_true',
                         help='also fit a small rotation around Z when radius is positive')
@@ -272,6 +282,8 @@ def main():
         parser.error('a body-centered grid requires a positive even grid edge')
     if any(not 1 <= group < 2**32 for group in args.scans_per_frame):
         parser.error('scans-per-frame must be a positive unsigned 32-bit integer')
+    if args.first_frame_scans is not None and not 1 <= args.first_frame_scans < min(args.scans_per_frame):
+        parser.error('first-frame-scans must be positive and smaller than each scans-per-frame')
     if any(not 0 <= radius < 2**32 for radius in args.radius_mm):
         parser.error('radius-mm must be an unsigned 32-bit integer')
     if args.align_range_mm is not None and not (

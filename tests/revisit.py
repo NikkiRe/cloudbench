@@ -192,6 +192,18 @@ for malformed in (b'\x01', count.pack(1), count.pack(2**32 - 1),
                             capture_output=True)
     assert result.returncode and not result.stdout
 
+startup = framed([points(0.0), [], *(points(i) for i in range(2, 9))])
+startup_command = [revisit, '13', '0', '0', '4', '--frame-events=scan']
+normal = subprocess.run(startup_command, input=startup, capture_output=True, check=True)
+early = subprocess.run([*startup_command, '--first-frame-scans=1'], input=startup,
+                       capture_output=True, check=True)
+assert normal.stderr.splitlines() == [b'frame 0 3 4', b'frame 3 7 8', b'frame 7 8 9']
+assert early.stderr.splitlines() == [b'frame 0 1 1', b'frame 1 3 4',
+                                    b'frame 3 7 8', b'frame 7 8 9']
+assert decode(early.stdout) == decode(normal.stdout) == set(points(0, *range(2, 9)))
+assert subprocess.run([*startup_command, '--first-frame-scans=4'], input=startup,
+                      capture_output=True).returncode
+
 with tempfile.TemporaryDirectory() as work:
     directory = Path(work)
     (directory / 'capture').write_bytes(b''.join(
@@ -242,6 +254,13 @@ with tempfile.TemporaryDirectory() as work:
     assert rows['3', '1']['input_duration_s'] == '0.1'
     selected = json.loads(pick.stderr.split('recommended profile ', 1)[1])
     assert (selected['radius_mm'], selected['scans_per_frame'], selected['align_yaw']) == (3, 1, True)
+    split = subprocess.check_output(
+        [*command, '--radius-mm', '3', '--scans-per-frame', '2', '--first-frame-scans', '1',
+         '--timestamp-field', 'timebase', '--max-p95-ms', '20'], text=True)
+    first = next(csv.DictReader(split.splitlines()))
+    assert first['first_frame_scans'] == '1' and first['wire_frames'] == '2'
+    assert 0 < float(first['modeled_first_frame_ms']) < 20
+    assert 50 <= float(rows['3', '2']['modeled_first_frame_ms']) < 60
     rejected = subprocess.run([*timeline, '--channel-mbps', '0.00001'],
                               capture_output=True, text=True)
     assert rejected.returncode == 1 and 'modeled bitrate' in rejected.stderr

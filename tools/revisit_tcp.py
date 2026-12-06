@@ -40,7 +40,7 @@ def feed_capture(args, counts, ready, output, start, stop):
 
 def receive_map(source, output, expected, start, first_at):
     samples = []
-    last_delivery = start
+    first_delivery = last_delivery = start
     received = 0
     with output.open('wb') as target:
         while (item := expected.get()) is not None:
@@ -53,16 +53,20 @@ def receive_map(source, output, expected, start, first_at):
                 remaining -= len(data)
                 target.write(data)
             last_delivery = time.monotonic()
+            if not samples:
+                first_delivery = last_delivery
             samples.append(last_delivery - start - first_at(first))
             received += count
         if source.read(1):
             raise ValueError('decoder returned extra map records')
-    return received, samples, last_delivery
+    return received, samples, first_delivery, last_delivery
 
 
 def replay(args, counts, ready, first_at, restored):
     encode = [args.cloudrevisit, str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), str(args.flush_ms), '--frame-events']
+    if args.first_frame_scans is not None:
+        encode.append(f'--first-frame-scans={args.first_frame_scans}')
     if args.align or args.align_yaw:
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
@@ -109,7 +113,7 @@ def replay(args, counts, ready, first_at, restored):
                     if sender.returncode:
                         raise ValueError(diagnostic or 'encoder failed')
                     lateness = feeding.result(timeout=15)
-                    received, lags, last_delivery = receiving.result(timeout=15)
+                    received, lags, first_delivery, last_delivery = receiving.result(timeout=15)
                     receiver_rss = wait_with_peak_rss(receiver, timeout=15)
                     if receiver.returncode:
                         raise ValueError('decoder failed')
@@ -130,6 +134,7 @@ def replay(args, counts, ready, first_at, restored):
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms,
+        'first_frame_scans': args.first_frame_scans, 'first_frame_ms': 1000 * (first_delivery - start),
         'input_rate': args.rate, 'timestamp_field': args.timestamp_field,
         'input_duration_s': source_duration, 'channel_mbps': args.channel_mbps, 'frames': frames,
         'mss': args.mss, 'packet_overhead_bytes': args.packet_overhead_bytes,
@@ -178,6 +183,8 @@ def main():
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
     parser.add_argument('--scans-per-frame', type=int, default=8)
+    parser.add_argument('--first-frame-scans', type=int,
+                        help='send the first update after this many scans, then finish the usual group')
     parser.add_argument('--flush-ms', type=int, default=22)
     parser.add_argument('--align', action='store_true')
     parser.add_argument('--align-yaw', action='store_true',
@@ -206,6 +213,8 @@ def main():
         parser.error('a body-centered grid requires a positive even grid edge')
     if not 1 <= args.scans_per_frame < 2**32 or not 0 <= args.flush_ms < 2**32:
         parser.error('invalid scan group size or flush interval')
+    if args.first_frame_scans is not None and not 1 <= args.first_frame_scans < args.scans_per_frame:
+        parser.error('first-frame-scans must be positive and smaller than scans-per-frame')
     if args.align_range_mm is not None and not 1 <= args.radius_mm <= args.align_range_mm < 2**32:
         parser.error('alignment range must cover a positive revisit radius')
     if (args.align or args.align_yaw) and not args.radius_mm:
