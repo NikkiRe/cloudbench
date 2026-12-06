@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import math
 import os
@@ -332,6 +333,22 @@ assert subprocess.run([revisit, '13', '0', '0', '6', '--flush-points=4294967295'
 
 with tempfile.TemporaryDirectory() as work:
     directory = Path(work)
+    capture = directory / 'rate.framed'
+    capture.write_bytes(framed([points(1, 2), [], points(3)]))
+    rate_cli = Path(replay).with_name('encoder_rate.py')
+    rate_command = [sys.executable, rate_cli, '--workers', '2', '--repeats', '2',
+                    revisit, capture, '13', '0', '0', '1']
+    measured = json.loads(subprocess.check_output(rate_command))
+    assert (measured['scans_per_recording'], measured['observations_per_recording']) == (3, 3)
+    wire = subprocess.check_output([revisit, '13', '0', '0', '1'], input=capture.read_bytes())
+    assert measured['wire_sha256'] == hashlib.sha256(wire).hexdigest()
+    assert len(measured['trials']) == 2 and measured['workers'] == 2
+    for trial in measured['trials']:
+        assert math.isclose(trial['elapsed_s'] * trial['complete_replays_per_s'], 2)
+        assert math.isclose(trial['scans_per_s'], 3 * trial['complete_replays_per_s'])
+    capture.write_bytes(capture.read_bytes()[:-1])
+    invalid_rate = subprocess.run(rate_command, capture_output=True)
+    assert invalid_rate.returncode and b'incomplete records' in invalid_rate.stderr
     (directory / 'capture').write_bytes(b''.join(
         point.pack(*p) for p in points(0.0, 0.002, 1.0)))
     (directory / 'reference').write_bytes(b''.join(point.pack(*p) for p in points(0.0, 1.0)))

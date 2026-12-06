@@ -1,0 +1,361 @@
+{
+  "platform": "ARM64 macOS, Release. Real loopback TCP at 2 Mbit/s, MSS 1448, 64 modeled bytes per segment and per ACK, recorded scan timebase.",
+  "baseline_commit": "f34253d0aec3a97453a8705a4ae39c037e7ab949",
+  "implementation": "9e84dc9635346fbbdef564a90e75ebaa6862c986",
+  "metrics": "Decode rate counts independently decoded detail updates from replay start through the final delivery. No duplicate display ticks. Whole-group latency uses the last part only. Cadence window counts exclude the trailing partial second.",
+  "scenes": {
+    "cave_bag_0": {
+      "parameters": {
+        "radius_mm": 0,
+        "grid_mm": 6,
+        "site_radius_mm": 8,
+        "scans_per_frame": 16,
+        "samples": 128,
+        "chunk_segments": 1,
+        "split_grid_points": 12000
+      },
+      "tcp": {
+        "visible_previews": 461,
+        "preview_hz": 9.743677529621946,
+        "preview_interval_p95_ms": 107.09245805628598,
+        "preview_max_interval_ms": 1397.7438749279827,
+        "source_max_interval_ms": 1400.0239790000003,
+        "detail_updates_hz": 11.656209935806285,
+        "compressed_previews": 461,
+        "detail_interval_p95_ms": 147.40162482485175,
+        "detail_max_interval_ms": 2654.475208139047,
+        "detail_full_seconds": 50,
+        "detail_seconds_with_four": 47,
+        "detail_groups": 30,
+        "split_grid_points": 12000,
+        "compact_preview": true,
+        "morton_entropy": true,
+        "preview_points": 59008,
+        "preview_scans": 461,
+        "detail_frames": 593,
+        "decoded_map_points": 7709613,
+        "preview_p95_ms": 14.95692300057172,
+        "preview_max_ms": 52.36316491819262,
+        "detail_decode_p95_ms": 4774.263471846176,
+        "network_bytes": 11546727,
+        "offered_mbps": 1.952939065686223,
+        "received_map_sha256": "f4d92a10a2f3faf474794803ed9c5ba8bdd715fe2aaf5be6d0969a89e1f3717e"
+      },
+      "quality": {
+        "reference": 7709613,
+        "received": 7709613,
+        "matched": 7709613,
+        "missing": 0,
+        "extra": 0,
+        "shifted": 6987903,
+        "matched_rmse_m": 0.003562166193728826,
+        "max_shift_m": 0.007999999914318323,
+        "reference_duplicates": 0,
+        "received_duplicates": 0,
+        "matching": "ordered_frames",
+        "collision_fraction": 0.0
+      },
+      "decoded_sha256": "e22f989f6d36baa5aef43b86b07ea20a64a5d4281e1cf5ea6ce2d7706aa5b571",
+      "encoder_trials": [
+        {
+          "mode": "base",
+          "elapsed_s": 5.959998375037685,
+          "peak_rss_mib": 479.171875,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 5.585044082952663,
+          "peak_rss_mib": 510.703125,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 5.200049875071272,
+          "peak_rss_mib": 509.078125,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        },
+        {
+          "mode": "base",
+          "elapsed_s": 6.050570082850754,
+          "peak_rss_mib": 518.765625,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        },
+        {
+          "mode": "base",
+          "elapsed_s": 5.891990874893963,
+          "peak_rss_mib": 508.828125,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 5.1398183749988675,
+          "peak_rss_mib": 526.890625,
+          "observations": 9220224,
+          "wire_bytes": 9943001,
+          "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+        }
+      ],
+      "encoder_groups_per_trial": 16
+    },
+    "cave_bag_1": {
+      "parameters": {
+        "radius_mm": 0,
+        "grid_mm": 6,
+        "site_radius_mm": 8,
+        "scans_per_frame": 12,
+        "samples": 128,
+        "chunk_segments": 1,
+        "split_grid_points": 12000
+      },
+      "tcp": {
+        "visible_previews": 299,
+        "preview_hz": 9.61107200630451,
+        "preview_interval_p95_ms": 107.25366603583097,
+        "preview_max_interval_ms": 1396.3963750284165,
+        "source_max_interval_ms": 1400.114105,
+        "detail_updates_hz": 10.793358811009861,
+        "compressed_previews": 299,
+        "detail_interval_p95_ms": 203.33329192362726,
+        "detail_max_interval_ms": 1647.675417130813,
+        "detail_full_seconds": 33,
+        "detail_seconds_with_four": 31,
+        "detail_groups": 26,
+        "split_grid_points": 12000,
+        "compact_preview": true,
+        "morton_entropy": true,
+        "preview_points": 38272,
+        "preview_scans": 299,
+        "detail_frames": 366,
+        "decoded_map_points": 4956238,
+        "preview_p95_ms": 14.308558970753893,
+        "preview_max_ms": 15.342934903699756,
+        "detail_decode_p95_ms": 3770.0935589752653,
+        "network_bytes": 7663866,
+        "offered_mbps": 1.9714112902483354,
+        "received_map_sha256": "0cc3f3faa26d912d19b5af4ad0f01816a5249d8e19e4cca5ef7da20a5a7417a3"
+      },
+      "quality": {
+        "reference": 4956238,
+        "received": 4956238,
+        "matched": 4956238,
+        "missing": 0,
+        "extra": 0,
+        "shifted": 4299872,
+        "matched_rmse_m": 0.0034427226058044605,
+        "max_shift_m": 0.007999999914318323,
+        "reference_duplicates": 0,
+        "received_duplicates": 0,
+        "matching": "ordered_frames",
+        "collision_fraction": 0.0
+      },
+      "decoded_sha256": "ab20bdf1c2124532b3b1cd6bd9c9d49167aba381b5f24c63016da41aebf95bff",
+      "encoder_trials": [
+        {
+          "mode": "base",
+          "elapsed_s": 3.508405625121668,
+          "peak_rss_mib": 305.9375,
+          "observations": 5980032,
+          "wire_bytes": 6240042,
+          "sha256": "cc2ab0935f17d39809dddccc64c6bb1b9b307e7a0f77361b5b47cc79014212b2"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 3.0386649591382593,
+          "peak_rss_mib": 331.109375,
+          "observations": 5980032,
+          "wire_bytes": 6240042,
+          "sha256": "cc2ab0935f17d39809dddccc64c6bb1b9b307e7a0f77361b5b47cc79014212b2"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 3.087140374816954,
+          "peak_rss_mib": 346.171875,
+          "observations": 5980032,
+          "wire_bytes": 6240042,
+          "sha256": "cc2ab0935f17d39809dddccc64c6bb1b9b307e7a0f77361b5b47cc79014212b2"
+        },
+        {
+          "mode": "base",
+          "elapsed_s": 3.554419167106971,
+          "peak_rss_mib": 331.171875,
+          "observations": 5980032,
+          "wire_bytes": 6240042,
+          "sha256": "cc2ab0935f17d39809dddccc64c6bb1b9b307e7a0f77361b5b47cc79014212b2"
+        }
+      ],
+      "encoder_groups_per_trial": 16
+    },
+    "hangar_bag_2": {
+      "parameters": {
+        "radius_mm": 0,
+        "grid_mm": 14,
+        "site_radius_mm": 8,
+        "scans_per_frame": 48,
+        "samples": 16,
+        "chunk_segments": 4,
+        "split_grid_points": 18000
+      },
+      "tcp": {
+        "visible_previews": 2148,
+        "preview_hz": 9.943888476765354,
+        "preview_interval_p95_ms": 117.71879182197154,
+        "preview_max_interval_ms": 1404.496958013624,
+        "source_max_interval_ms": 1400.0846119999999,
+        "detail_updates_hz": 8.18529850865549,
+        "compressed_previews": 2148,
+        "detail_interval_p95_ms": 165.01499991863966,
+        "detail_max_interval_ms": 6236.042666947469,
+        "detail_full_seconds": 226,
+        "detail_seconds_with_four": 192,
+        "detail_groups": 46,
+        "split_grid_points": 18000,
+        "compact_preview": true,
+        "morton_entropy": true,
+        "preview_points": 34368,
+        "preview_scans": 2148,
+        "detail_frames": 1858,
+        "decoded_map_points": 36051727,
+        "preview_p95_ms": 29.421519854167855,
+        "preview_max_ms": 293.73811187744536,
+        "detail_decode_p95_ms": 15815.529238996276,
+        "network_bytes": 53834874,
+        "offered_mbps": 1.9938837898817536,
+        "received_map_sha256": "f9ff660b27144e2b173058240e1a06a8a28cb0badd6ed1d915c0d05c6b2ab400"
+      },
+      "quality": {
+        "reference": 36051727,
+        "received": 36051727,
+        "matched": 36051727,
+        "missing": 0,
+        "extra": 0,
+        "shifted": 33108253,
+        "matched_rmse_m": 0.00524682343313487,
+        "max_shift_m": 0.007999999448657036,
+        "reference_duplicates": 0,
+        "received_duplicates": 0,
+        "matching": "ordered_frames",
+        "collision_fraction": 0.0,
+        "wire_sha256": "a55ad095a940f8754a5bbc700896e72fbcc4bf56a07d00a32ec70cb56bbecc84",
+        "decoded_sha256": "6e667471dbe77f1210a8d823189aa59b1376f3e1f55a51a3a1a72adac4bf553f"
+      },
+      "decoded_sha256": "6e667471dbe77f1210a8d823189aa59b1376f3e1f55a51a3a1a72adac4bf553f",
+      "encoder_trials": [
+        {
+          "mode": "base",
+          "elapsed_s": 19.375210041878745,
+          "peak_rss_mib": 1922.484375,
+          "observations": 42959712,
+          "wire_bytes": 48919763,
+          "sha256": "421c4a1639cb23158e4a75808aa71108f5255c033acc0da626a50fa7e7df3425"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 16.76358366687782,
+          "peak_rss_mib": 1978.109375,
+          "observations": 42959712,
+          "wire_bytes": 48919763,
+          "sha256": "421c4a1639cb23158e4a75808aa71108f5255c033acc0da626a50fa7e7df3425"
+        },
+        {
+          "mode": "stage",
+          "elapsed_s": 16.648624666966498,
+          "peak_rss_mib": 2042.125,
+          "observations": 42959712,
+          "wire_bytes": 48919763,
+          "sha256": "421c4a1639cb23158e4a75808aa71108f5255c033acc0da626a50fa7e7df3425"
+        },
+        {
+          "mode": "base",
+          "elapsed_s": 19.260543666081503,
+          "peak_rss_mib": 1912.921875,
+          "observations": 42959712,
+          "wire_bytes": 48919763,
+          "sha256": "421c4a1639cb23158e4a75808aa71108f5255c033acc0da626a50fa7e7df3425"
+        }
+      ],
+      "encoder_groups_per_trial": 40
+    }
+  },
+  "small_unsplit_groups_cave_bag_0": [
+    {
+      "scans_per_group": 2,
+      "frames": 231,
+      "offered_mbps": 2.672272053683566
+    },
+    {
+      "scans_per_group": 1,
+      "frames": 461,
+      "offered_mbps": 2.9525544419072567
+    }
+  ],
+  "concurrent_cave_bag_0": {
+    "four": [
+      {
+        "workers": 4,
+        "elapsed_s": 6.031191125046462,
+        "completed_recordings_per_second": 0.6632189093442443,
+        "observations_per_second": 6115026.905189625,
+        "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+      },
+      {
+        "workers": 4,
+        "elapsed_s": 6.064461541827768,
+        "completed_recordings_per_second": 0.6595804050221481,
+        "observations_per_second": 6081479.0803149305,
+        "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+      }
+    ],
+    "eight": [
+      {
+        "workers": 8,
+        "elapsed_s": 6.866780166979879,
+        "completed_recordings_per_second": 1.1650292867200567,
+        "observations_per_second": 10741830.990119148,
+        "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+      },
+      {
+        "workers": 8,
+        "elapsed_s": 6.674627250060439,
+        "completed_recordings_per_second": 1.1985688039624325,
+        "observations_per_second": 11051072.851945715,
+        "sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0"
+      }
+    ],
+    "repro4": {
+      "workers": 4,
+      "scans_per_recording": 461,
+      "observations_per_recording": 9220224,
+      "encoder_arguments": [
+        "19",
+        "0",
+        "6",
+        "16",
+        "--bcc-neighbors",
+        "--site-radius-mm=8",
+        "--first-frame-scans=1",
+        "--pipeline",
+        "--morton-entropy"
+      ],
+      "wire_sha256": "e1f0e5d030d29a162b40d3d3d0328022b30850cf4ea932a756cbe5a21b86f3c0",
+      "trials": [
+        {
+          "elapsed_s": 5.982746249996126,
+          "complete_replays_per_s": 0.6685892787116937,
+          "scans_per_s": 308.2196574860908,
+          "observations_per_s": 6164542.913720247
+        }
+      ]
+    }
+  }
+}
