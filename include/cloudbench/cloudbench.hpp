@@ -107,7 +107,6 @@ class MapUpdateEncoder {
     };
     struct RepresentativeShard {
         std::vector<std::uint32_t> hashes;
-        std::vector<Record> centers;
         std::vector<PointId> point_ids;
         std::size_t count = 0;
     };
@@ -127,7 +126,13 @@ class MapUpdateEncoder {
     void erase_representative(const Record &) noexcept;
     MapPacking packing;
     std::uint32_t grid_mm;
-    std::size_t cached_slots_per_shard;
+    // A site is owned by an immutable input ID. Keep recent owners in pages
+    // independent of hash slots so resizing either index never copies the cache.
+    static constexpr std::size_t page_slots = 1024;
+    std::size_t recent_slots;
+    std::vector<std::vector<Record>> recent_pages;
+    Record &recent_center(PointId id) noexcept;
+    const Record &recent_center(PointId id) const noexcept;
     std::deque<StoredPoint> stored_points;
     std::array<Shard, 1 << shard_bits> seen;
     // Both indexes refer to the same stable points.

@@ -167,7 +167,7 @@ void RevisitEncoder::queue_scan(Block scan) {
         for (size_t offset = 0; offset < scan.records.size(); offset += scan.stride)
             check_position(scan.records.subspan(offset, scan.stride));
         if (pending.size() + largest_update > pending.capacity())
-            pending.reserve(std::max(pending.size() + largest_update, pending.capacity() * 2));
+            pending.reserve(std::max(pending.size() + largest_update, std::min(max_update_bytes, pending.capacity() * 2)));
         for (size_t offset = 0; offset < scan.records.size(); offset += scan.stride)
             append_tagged(pending, scan.records.subspan(offset, scan.stride), tag_offset);
         return;
@@ -553,7 +553,7 @@ void RevisitEncoder::queue_scan(Block scan) {
         reserve_cells(cells[i], cells[i].occupied + additional[i]);
     const auto queued = pending.size() + packed_stride * newly_queued.size();
     if (queued > pending.capacity())
-        pending.reserve(std::max(queued, pending.capacity() * 2));
+        pending.reserve(std::max(queued, std::min(max_update_bytes, pending.capacity() * 2)));
     if (index_growth)
         installed.resize(required);
     for (const auto point : newly_queued) {
@@ -573,10 +573,20 @@ void RevisitEncoder::queue_scan(Block scan) {
     }
 }
 
+void RevisitEncoder::swap_batch(Bytes &empty) {
+    if (!empty.empty())
+        throw std::invalid_argument("replacement batch must be empty");
+    pending.swap(empty);
+}
+
+Bytes RevisitEncoder::pack_batch(View records) {
+    return encoder.encode({records, MapUpdateEncoder::record_size});
+}
+
 Bytes RevisitEncoder::flush() {
     if (pending.empty())
         return {};
-    auto frame = encoder.encode({pending, MapUpdateEncoder::record_size});
+    auto frame = pack_batch(pending);
     pending.clear();
     return frame;
 }

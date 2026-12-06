@@ -106,6 +106,17 @@ for radius in (1, 3, 5):
     run(scans, exhaustive(scans, radius / 1000), radius=radius)
     run(scans, exhaustive(scans, radius / 1000), radius=radius, group=4)
 
+# The consumer must emit completed frames in order, even after empty scans
+# and a short final group. Every event identifies the same scan range.
+for radius in (0, 3):
+    args = [revisit, '13', str(radius), '8', '3', '--first-frame-scans=1',
+            '--frame-events=scan', '--bcc-neighbors']
+    data = framed([[], *scans, scans[-1], [], points(9.0)])
+    def encode_trace(flags):
+        result = subprocess.run([*args, *flags], input=data, capture_output=True, check=True, timeout=5)
+        return result.stdout, result.stderr
+    assert encode_trace([]) == encode_trace(['--pipeline'])
+
 # A coherent translation resolves a nearby ambiguous pair without changing the
 # reference coordinates. Opposing translations leave the ambiguity intact.
 anchors = points(*(i * 0.05 for i in range(1, 81)))

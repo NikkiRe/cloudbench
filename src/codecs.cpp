@@ -1074,10 +1074,9 @@ MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm)
 
 MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm, uint32_t site_cache_mib)
     : packing(packing), grid_mm(grid_mm),
-      // One additional shard accounts for the two buffers alive during a rehash.
-      cached_slots_per_shard(packing == MapPacking::morton_bcc_neighbors ?
-          std::min<uint64_t>((uint64_t(site_cache_mib) << 20) / (((1u << shard_bits) + 1) * sizeof(Record)),
-                             std::numeric_limits<size_t>::max()) : 0) {
+      recent_slots(packing == MapPacking::morton_bcc_neighbors ?
+          std::bit_floor(static_cast<size_t>(std::min<uint64_t>(
+              (uint64_t(site_cache_mib) << 20) / sizeof(Record), no_point))) : 0) {
     check(grid_mm <= grid_limit && (!grid_mm || packing != MapPacking::millimeter),
           "invalid map grid step");
     check(!uses_bcc(packing) || (grid_mm && !(grid_mm % 2)),
@@ -1138,6 +1137,15 @@ bool MapUpdateEncoder::stored_center(PointId id, Record &center) const noexcept 
            (!site || offset_center(center, int32_t(grid_mm), site, center));
 }
 
+const MapUpdateEncoder::Record &MapUpdateEncoder::recent_center(PointId id) const noexcept {
+    const auto index = id & (recent_slots - 1);
+    return recent_pages[index / page_slots][index % page_slots];
+}
+
+MapUpdateEncoder::Record &MapUpdateEncoder::recent_center(PointId id) noexcept {
+    return const_cast<Record &>(std::as_const(*this).recent_center(id));
+}
+
 size_t MapUpdateEncoder::representative_slot(const RepresentativeShard &shard,
                                              const Record &center,
                                              uint32_t hash) const noexcept {
@@ -1146,8 +1154,9 @@ size_t MapUpdateEncoder::representative_slot(const RepresentativeShard &shard,
     while (shard.hashes[index]) {
         if (shard.hashes[index] == hash) {
             Record reconstructed;
-            if (index < shard.centers.size() ? shard.centers[index] == center :
-                (stored_center(shard.point_ids[index], reconstructed) && reconstructed == center))
+            const auto id = shard.point_ids[index];
+            if (stored_points.size() - id <= recent_slots ? recent_center(id) == center :
+                (stored_center(id, reconstructed) && reconstructed == center))
                 break;
         }
         index = (index + 1) & mask;
@@ -1162,7 +1171,6 @@ void MapUpdateEncoder::reserve_representatives(RepresentativeShard &shard,
                                                   shard.point_ids.max_size()), count);
     if (capacity == shard.hashes.size())
         return;
-    std::vector<Record> centers(std::min(capacity, cached_slots_per_shard));
     std::vector<uint32_t> hashes(capacity);
     std::vector<PointId> points(capacity);
     for (size_t old = 0; old < shard.hashes.size(); ++old) {
@@ -1171,15 +1179,8 @@ void MapUpdateEncoder::reserve_representatives(RepresentativeShard &shard,
             const auto index = free_slot(hashes, hash);
             hashes[index] = hash;
             points[index] = shard.point_ids[old];
-            if (index < centers.size()) {
-                if (old < shard.centers.size())
-                    centers[index] = shard.centers[old];
-                else
-                    check(stored_center(points[index], centers[index]), "invalid stored BCC center");
-            }
         }
     }
-    shard.centers.swap(centers);
     shard.hashes.swap(hashes);
     shard.point_ids.swap(points);
 }
@@ -1387,7 +1388,11 @@ Bytes MapUpdateEncoder::encode(Block block) {
             reserve_representatives(shard, shard.count + center_counts[i]);
         }
     }
-    stored_points.resize(first + pending_points.size());
+    const auto total = first + pending_points.size();
+    const auto cached = std::min(total, recent_slots);
+    while (recent_pages.size() < cached / page_slots + (cached % page_slots != 0))
+        recent_pages.emplace_back(page_slots);
+    stored_points.resize(total);
     for (size_t i = 0; i < pending_points.size(); ++i) {
         const auto id = static_cast<PointId>(first + i);
         const auto &point = pending_points[i];
@@ -1405,9 +1410,10 @@ Bytes MapUpdateEncoder::encode(Block block) {
         auto &shard = representatives[representative_shard(hash)];
         const auto index = free_slot(shard.hashes, hash);
         shard.hashes[index] = hash;
-        if (index < shard.centers.size())
-            shard.centers[index] = representative.key;
-        shard.point_ids[index] = static_cast<PointId>(first + pending_id);
+        const auto id = static_cast<PointId>(first + pending_id);
+        if (total - id <= recent_slots)
+            recent_center(id) = representative.key;
+        shard.point_ids[index] = id;
         ++shard.count;
     }
     for (const auto &center : resolved)

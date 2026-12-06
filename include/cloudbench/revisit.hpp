@@ -30,6 +30,11 @@ class RevisitEncoder {
     // Emit one update for all queued scans. Call on the latency deadline even
     // if fewer than the usual number of scans arrived.
     Bytes flush();
+    // For a two-stage pipeline: the scan producer swaps out a completed batch.
+    // The replacement must be empty. Only one ordered consumer may call
+    // pack_batch; it can do so concurrently with queue_scan and swap_batch.
+    void swap_batch(Bytes &empty);
+    Bytes pack_batch(View records);
     std::size_t pending_bytes() const noexcept { return pending.size(); }
 
   private:

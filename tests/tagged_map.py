@@ -311,8 +311,7 @@ def check_bcc_neighbors():
         quality = score(tagged(dense), output, '--tolerance-m', '0.008')
         assert quality['missing'] == quality['extra'] == '0'
 
-    # More than 1 MiB of center keys makes rehashes move entries across the
-    # cache boundary. Later exact hits must still restore their original owners.
+    # More than 1 MiB of centers wraps the cache and grows the hash index. Later exact hits must still restore their original owners.
     centers = [(x * .008, y * .008, 0.0, 7) for x in range(-130, 130) for y in range(260)]
     owners = [(x + .001, y, z, tag) for x, y, z, tag in centers]
     data = tagged(owners + centers + owners)

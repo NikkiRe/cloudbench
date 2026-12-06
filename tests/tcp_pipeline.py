@@ -1,6 +1,7 @@
 """Check capture framing, compression, TCP transport and map scoring."""
 
 import csv
+import hashlib
 import json
 import socket
 import struct
@@ -55,6 +56,15 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         wire = subprocess.check_output(
             [encoder, '19', '3', '5', '2', '25', '--align-range-mm=8'],
             input=framed, timeout=5)
+        # Reassemble the full map on the same connection as sampled overlays.
+        trace = subprocess.run([encoder, '19', '2', '8', '2', '--first-frame-scans=1', '--align',
+                                '--bcc-neighbors'], input=framed, capture_output=True, check=True, timeout=5)
+        preview = json.loads(subprocess.check_output(
+            [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
+             capture, metadata, '--samples', '2', '--scans-per-frame', '2', '--pipeline',
+             '--timestamp-field', 'log_ns'], timeout=5))
+        assert preview['preview_scans'] == len(scans) and preview['preview_points'] == 6
+        assert preview['received_map_sha256'] == hashlib.sha256(trace.stdout).hexdigest()
         received.write_bytes(send_over_tcp(wire, decoder))
         output = subprocess.check_output(
             [scorer, 'tagged', reference, received, '0.00434'], timeout=5, text=True)
@@ -91,6 +101,10 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         neighbors = json.loads(subprocess.check_output(ordered, timeout=5))
         assert neighbors['bcc_neighbors'] and neighbors['quality']['matched'] == len(expected)
         assert neighbors['site_cache_mib'] == 1
+        concurrent = json.loads(subprocess.check_output([*ordered, '--pipeline'], timeout=5))
+        assert concurrent['pipeline'] and not neighbors['pipeline']
+        for field in ('quality', 'frames', 'map_points', 'app_bytes', 'network_bytes'):
+            assert concurrent[field] == neighbors[field]
         assert neighbors['quality']['matching'] == 'ordered_frames'
         reverse = work / 'reverse.xyz13'
         reverse.write_bytes(b''.join(XYZ_TAG.pack(*point) for point in reversed(expected)))

@@ -2,6 +2,9 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <exception>
+#include <semaphore>
+#include <thread>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -24,9 +27,70 @@ uint32_t parse(std::string_view text) {
         throw std::invalid_argument("expected an unsigned integer argument");
     return value;
 }
+// A single hand-off slot. The producer can fill the next batch while the
+// consumer packs and writes the current batch. No map state is duplicated.
+template<class Emit>
+class BatchPacker {
+    RevisitEncoder &encoder;
+    Emit emit;
+    Bytes batch;
+    uint64_t first = 0, end = 0, scan = 0;
+    bool stopping = false;
+    std::exception_ptr failure;
+    std::binary_semaphore idle{1}, ready{0};
+    std::thread worker;
+
+    void run() noexcept {
+        for (;;) {
+            ready.acquire();
+            if (stopping)
+                return;
+            try {
+                emit(encoder.pack_batch(batch), first, end, scan);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            batch.clear();
+            idle.release();
+        }
+    }
+
+  public:
+    BatchPacker(RevisitEncoder &encoder, Emit emit)
+        : encoder(encoder), emit(emit), worker([this] { run(); }) {}
+    ~BatchPacker() {
+        idle.acquire();
+        stopping = true;
+        ready.release();
+        worker.join();
+    }
+    void submit(uint64_t begin, uint64_t last, uint64_t scans) {
+        idle.acquire();
+        try {
+            if (failure)
+                std::rethrow_exception(failure);
+            encoder.swap_batch(batch);
+        } catch (...) {
+            idle.release();
+            throw;
+        }
+        first = begin;
+        end = last;
+        scan = scans;
+        ready.release();
+    }
+    void drain() {
+        idle.acquire();
+        auto error = failure;
+        idle.release();
+        if (error)
+            std::rethrow_exception(error);
+    }
+};
 } // namespace
 
 int main(int argc, char **argv) try {
+    bool pipeline = false;
     bool align = false;
     bool align_yaw = false;
     bool frame_events = false;
@@ -44,7 +108,9 @@ int main(int argc, char **argv) try {
     constexpr std::string_view flush_points_option = "--flush-points=";
     while (argc > 4) {
         const std::string_view option(argv[argc - 1]);
-        if (option == "--align" && !align) {
+        if (option == "--pipeline" && !pipeline) {
+            pipeline = true;
+        } else if (option == "--align" && !align) {
             align = true;
         } else if (option == "--align-yaw" && !align_yaw) {
             align_yaw = true;
@@ -81,7 +147,7 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--site-cache-mib=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
+            "[--pipeline] [--site-cache-mib=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
             "[--frame-events[=scan]] [--bcc|--bcc-compact|--bcc-blocks|--bcc-neighbors]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
@@ -106,8 +172,8 @@ int main(int argc, char **argv) try {
     std::optional<Clock::time_point> deadline;
     uint32_t queued_scans = 0;
     uint64_t observed = 0, first_observation = 0, completed_scans = 0;
-    const auto flush = [&] {
-        auto frame = encoder.flush();
+    const auto emit = [frame_events, scan_events](const Bytes &frame, uint64_t first_observation,
+                                                 uint64_t observed, uint64_t completed_scans) {
         if (!frame.empty()) {
             if (frame_events) {
                 std::cerr << "frame " << first_observation << ' ' << observed;
@@ -118,6 +184,17 @@ int main(int argc, char **argv) try {
             std::cout.write(reinterpret_cast<const char *>(frame.data()), frame.size()).flush();
             if (!std::cout)
                 throw std::runtime_error("output error");
+        }
+    };
+    std::optional<BatchPacker<decltype(emit)>> worker;
+    if (pipeline)
+        worker.emplace(encoder, emit);
+    const auto flush = [&] {
+        if (encoder.pending_bytes()) {
+            if (worker)
+                worker->submit(first_observation, observed, completed_scans);
+            else
+                emit(encoder.flush(), first_observation, observed, completed_scans);
         }
         queued_scans = 0;
         deadline.reset();
@@ -207,6 +284,8 @@ int main(int argc, char **argv) try {
     }
     if (queued_scans)
         flush();
+    if (worker)
+        worker->drain();
 } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;
