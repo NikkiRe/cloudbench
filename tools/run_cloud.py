@@ -11,9 +11,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from revisit_input import capture_timing, counts_from_metadata, validate_capture_size, write_scans
-from revisit_tcp import score_pair
+from revisit_tcp import score_in_frames, score_pair
+from map_soak import read_map_frame
 
 HERE = Path(__file__).resolve().parent
 XYZ = struct.Struct('<fffB')
@@ -106,14 +108,14 @@ def write_union(binary, stride, target, scratch):
     """Deduplicate original XYZ+tag independently, outside the timed replay."""
     record = XYZ if stride == 13 else struct.Struct('<fff5xBx')
     with closing(sqlite3.connect(scratch)) as db, db:
-        db.execute('CREATE TABLE points(k BLOB PRIMARY KEY) WITHOUT ROWID')
+        db.execute('CREATE TABLE points(k BLOB UNIQUE NOT NULL)')
         with binary.open('rb') as src:
             while block := src.read(stride * 65536):
                 db.executemany('INSERT OR IGNORE INTO points VALUES (?)',
                                ((XYZ.pack(x or 0., y or 0., z or 0., t),)
                                 for x, y, z, t in record.iter_unpack(block)))
         with target.open('wb') as dst:
-            dst.writelines(k for k, in db.execute('SELECT k FROM points ORDER BY k'))
+            dst.writelines(k for k, in db.execute('SELECT k FROM points ORDER BY rowid'))
 
 
 def export_ply(binary, dest):
@@ -196,6 +198,8 @@ def run(a):
                   geometry_reference=('unique input XYZ+tag' if a.check_input else
                                       str(a.reference_map) if a.reference_map else 'not supplied'),
                   channel_fit=None)
+    verify = a.check_input or a.reference_map is not None
+    group_counts = []
     if a.rate or recorded:
         capture_timing(counts, a.rate, stamp, info)
         cmd = [sys.executable, HERE / 'preview_transport.py', encoder, decoder, binary, metadata,
@@ -206,7 +210,10 @@ def run(a):
                '--compact-preview', '--mss', '1448', '--packet-overhead-bytes', '64', '--decoded-map', restored]
         cmd += ['--input-rate', str(a.rate)] if a.rate else ['--timestamp-field', stamp]
         print(f'Replaying {n:,} observations over loopback TCP…', file=sys.stderr, flush=True)
+        if verify:
+            cmd.append('--include-group-counts')
         timed = json.loads(subprocess.check_output(cmd))
+        group_counts = timed.pop('group_counts', [])
         print(f"TCP {timed['offered_mbps']:.3f} Mbit/s, {timed['decoded_map_points']:,} map points.",
               file=sys.stderr, flush=True)
         report.update(mode='simulated_tcp' if a.rate else 'recorded_tcp', input_rate=a.rate, timestamp_field=None if a.rate else stamp,
@@ -225,6 +232,10 @@ def run(a):
                 raise RuntimeError('map encoder failed')
         with packed.open('rb') as wire, restored.open('wb') as dst:
             subprocess.run([decoder, 'decode', 'map'], stdin=wire, stdout=dst, check=True)
+        if verify:
+            with packed.open('rb') as wire:
+                while (frame := read_map_frame(wire)) is not None:
+                    group_counts.append(frame[1])
         report.update(mode='offline', encoded_bytes=packed.stat().st_size,
                       decoded_map_points=restored.stat().st_size // 13,
                       input_map_bytes_per_encoded_byte=n * 13 / packed.stat().st_size)
@@ -236,13 +247,19 @@ def run(a):
                                                     indent=2, ensure_ascii=False) + '\n')
         print('Checking geometry after replay (large maps can take several minutes)…',
               file=sys.stderr, flush=True)
-        if a.check_input:
-            with tempfile.TemporaryDirectory(dir=out) as tmp:
-                ref = Path(tmp) / 'reference.xyz13'
-                write_union(binary, stride, ref, Path(tmp) / 'points.db')
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            scratch = Path(tmp)
+            ref = a.reference_map
+            if a.check_input:
+                ref = scratch / 'reference.xyz13'
+                write_union(binary, stride, ref, scratch / 'points.db')
+            opts = SimpleNamespace(fused_reference=ref, reference_stride=13, tolerance_m=0.008)
+            q = score_in_frames(scorer, opts, restored, group_counts, scratch)
+            if q is None:
                 q = score_pair(scorer, ref, restored, 0.008, 13)
-        else:
-            q = score_pair(scorer, a.reference_map, restored, 0.008, 13)
+                q['matching'] = 'global'
+            else:
+                q['matching'] = 'ordered_groups_or_exact'
         report.update(verification_status='completed', geometry=q,
                       geometry_fit=(q['missing'] == q['extra'] == q['reference_duplicates'] ==
                                     q['received_duplicates'] == 0))

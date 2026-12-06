@@ -186,7 +186,7 @@ def score_pair(binary, reference, restored, tolerance, stride):
     return result
 
 
-def score_in_frames(binary, args, restored, frame_counts):
+def score_in_frames(binary, args, restored, frame_counts, scratch=None):
     # Disjoint, complete frame matchings prove a complete global matching.
     # A separate exact scan counts duplicates across frame boundaries.
     reference = args.fused_reference
@@ -197,8 +197,9 @@ def score_in_frames(binary, args, restored, frame_counts):
         return None
     if not totals['missing'] or not args.tolerance_m:
         return totals
-    expected_part = restored.with_name('reference-part')
-    actual_part = restored.with_name('received-part')
+    scratch = restored.parent if scratch is None else scratch
+    expected_part = scratch / 'reference-part'
+    actual_part = scratch / 'received-part'
     shifted = 0
     squared_sum = maximum = 0.0
     with reference.open('rb') as expected, restored.open('rb') as actual:

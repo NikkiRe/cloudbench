@@ -244,11 +244,15 @@ def run(args):
                 if splitter.poll() is None:
                     splitter.kill()
 
+    group_counts = []
+
     def collect_frames(codec, splitter):
         h = hashlib.sha256()
         last_end = last_scan = 0
         while (item := read_map_frame(codec.stdout)) is not None:
             frame, n = item
+            if args.include_group_counts:
+                group_counts.append(n)
             first, last_end, last_scan = read_scan_event(codec.stderr, last_end, last_scan, ends)
             if splitter is not None:
                 # The splitter reads a whole source frame before writing parts.
@@ -379,13 +383,14 @@ def run(args):
                 decoded_map_points=decoded_points, preview_p95_ms=p95(visible_lags),
                 preview_max_ms=1000 * max(visible_lags), detail_decode_p95_ms=p95(detail_lags),
                 network_bytes=network, offered_mbps=8 * network / ready[-1] / 1e6,
-                received_map_sha256=dhash.hex())
+                received_map_sha256=dhash.hex(), **({'group_counts': group_counts} if args.include_group_counts else {}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('encoder', 'decoder', 'capture', 'metadata'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--include-group-counts', action='store_true', help='record parent frame sizes for offline matching')
     parser.add_argument('--input-rate', type=int, help='simulate this many observations/s instead of using recorded timing')
     parser.add_argument('--timestamp-field', choices=('timebase', 'log_ns'), default='timebase')
     parser.add_argument('--stride', choices=(13, 19), type=int, default=19)
