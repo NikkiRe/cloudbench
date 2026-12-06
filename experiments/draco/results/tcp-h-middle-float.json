@@ -1,0 +1,24 @@
+{
+  "source": "h-middle.bin",
+  "mode": "float",
+  "bits": 13,
+  "network_bytes": 259942,
+  "offered_mbps": 2.9668814561297405,
+  "duration_s": 0.7009164440000001,
+  "first_detail_ms": 164.35724985785782,
+  "last_detail_ms": 1636.82937505655,
+  "drain_ms": 935.9129310565498,
+  "encode_ms": 27.066519999999997,
+  "quality": {
+    "reference": 133146,
+    "received": 133146,
+    "matched": 133146,
+    "missing": 0,
+    "extra": 0,
+    "shifted": 133146,
+    "matched_rmse_m": 0.003801572619221237,
+    "max_shift_m": 0.006947685926438081,
+    "reference_duplicates": 0,
+    "received_duplicates": 298
+  }
+}

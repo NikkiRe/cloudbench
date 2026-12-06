@@ -1,0 +1,24 @@
+{
+  "source": "a-start.bin",
+  "mode": "float",
+  "bits": 10,
+  "network_bytes": 158502,
+  "offered_mbps": 1.8120976743763304,
+  "duration_s": 0.69975036,
+  "first_detail_ms": 128.44445905648172,
+  "last_detail_ms": 1255.0833749119192,
+  "drain_ms": 555.3330149119192,
+  "encode_ms": 25.538149999999998,
+  "quality": {
+    "reference": 135394,
+    "received": 135394,
+    "matched": 135394,
+    "missing": 0,
+    "extra": 0,
+    "shifted": 135394,
+    "matched_rmse_m": 0.004579765859615719,
+    "max_shift_m": 0.007985731672858537,
+    "reference_duplicates": 0,
+    "received_duplicates": 6206
+  }
+}
