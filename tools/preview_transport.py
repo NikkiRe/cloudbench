@@ -10,14 +10,17 @@ import struct
 import subprocess
 import time
 import zlib
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
-from threading import Event
+from tempfile import TemporaryDirectory
+from threading import Condition, Event, Lock
 
 from map_replay import HEADER as MAP_HEADER
 from map_replay import add_network_options, validate_network_options
 from map_soak import TcpPacer, read_map_frame
+from revisit_tcp import score_pair
 from revisit_input import COUNT, capture_timing, counts_from_metadata, read_scan_event, validate_capture_size
 
 # kind (preview, map fragment, final map fragment), scan number, payload bytes
@@ -123,6 +126,38 @@ def receive(sock, ready, start, max_payload, args):
     return preview_lags, completions, preview_hash.digest(), detail_hash.digest(), decoded_points
 
 
+class DetailQueue:
+    """Bound queued compressed bytes, allowing one larger update when empty."""
+    def __init__(self, budget):
+        self.items = deque()
+        self.condition = Condition()
+        self.budget = budget
+        self.bytes = self.peak = 0
+
+    def put(self, item, timeout):
+        size = len(item[0])
+        with self.condition:
+            if not self.condition.wait_for(lambda: not self.items or self.bytes + size <= self.budget,
+                                           timeout=timeout):
+                raise queue.Full
+            self.items.append(item)
+            self.bytes += size
+            self.peak = max(self.bytes, self.peak)
+
+    def get_nowait(self):
+        with self.condition:
+            if not self.items:
+                raise queue.Empty
+            item = self.items.popleft()
+            self.bytes -= len(item[0])
+            self.condition.notify()
+            return item
+
+    def empty(self):
+        with self.condition:
+            return not self.items
+
+
 def run(args):
     metadata = json.loads(args.metadata.read_text())
     counts = counts_from_metadata(metadata, args.metadata)
@@ -140,10 +175,21 @@ def run(args):
         encode.append('--morton-entropy')
     if args.pipeline:
         encode.append('--pipeline')
-    if args.scans_per_frame > 1:
+    if args.flush_on_idle_link_ms:
+        encode.append('--flush-markers')
+    if args.idle_flush_ms:
+        encode.append(f'--idle-flush-ms={args.idle_flush_ms}')
+    if args.ramp_scans:
+        encode.append('--ramp-scans')
+    elif args.scans_per_frame > 1:
         encode.append('--first-frame-scans=1')
-    previews, details = queue.Queue(4), queue.Queue(1)
+    previews, details = queue.Queue(4), DetailQueue(args.detail_buffer_mib << 20)
     wake, stop = Event(), Event()
+
+    # Use the sender's clock and only actual detail writes. A remote receiver
+    # requires no feedback channel. Preview traffic never resets this clock.
+    activity_lock = Lock()
+    last_detail_write = None
 
     def publish(q, item):
         while not stop.is_set():
@@ -158,6 +204,8 @@ def run(args):
     def feed(codec, start):
         h = hashlib.sha256()
         points = 0
+        requests = 0
+        last_request = start
         with codec.stdin, args.capture.open('rb') as raw:
             for i, count in enumerate(counts):
                 scan = read_exact(raw, count * args.stride)
@@ -170,8 +218,16 @@ def run(args):
                 publish(previews, (i + 1, kind, data))
                 codec.stdin.write(COUNT.pack(count))
                 codec.stdin.write(scan)
+                if args.flush_on_idle_link_ms:
+                    now = time.monotonic()
+                    with activity_lock:
+                        last_write = last_detail_write
+                    if now - max(last_write or start, last_request) >= args.flush_on_idle_link_ms / 1000:
+                        codec.stdin.write(COUNT.pack(0xffffffff))
+                        last_request = now
+                        requests += 1
                 codec.stdin.flush()
-        return points, h.digest()
+        return points, h.digest(), requests
 
     def collect(codec):
         if not args.split_grid_points:
@@ -263,9 +319,12 @@ def run(args):
                             if not current:
                                 current = None
                         network += pacer.send(sender, HEADER.pack(kind, stamp, len(data)) + data, include_ack=True)
+                        if kind in (DETAIL, END_FRAME) and args.flush_on_idle_link_ms:
+                            with activity_lock:
+                                last_detail_write = time.monotonic()
                     sender.shutdown(socket.SHUT_WR)
                     lags, times, phash, dhash, decoded_points = rx.result(timeout=30)
-                    preview_points, expected = source.result()
+                    preview_points, expected, requests = source.result()
                     if (len(lags) != len(counts) or not times or decoded_points != map_points or
                             [s for s, _ in times] != [s for s, _ in first_times] or
                             phash != expected or dhash != frames.result()):
@@ -287,6 +346,10 @@ def run(args):
         groups[scan] = done - first
     detail_lags = list(groups.values())
     detail_intervals = [b[1] - a[1] for a, b in zip(times, times[1:])]
+    # Count startup too; a delayed first update must not hide a stall.
+    stalls = [(times[0][1], 0, times[0][0], 0.0)]
+    stalls.extend((b[1] - a[1], a[0], b[0], a[1]) for a, b in zip(times, times[1:]))
+    worst, previous_scan, next_scan, stall_start = max(stalls, key=lambda gap: gap[0])
     full_seconds = int(times[-1][1])
     per_second = [0] * full_seconds
     for _, done in times:
@@ -305,6 +368,11 @@ def run(args):
                 detail_interval_p95_ms=p95(detail_intervals) if detail_intervals else None,
                 detail_max_interval_ms=1000 * max(detail_intervals) if detail_intervals else None,
                 detail_full_seconds=full_seconds, detail_seconds_with_four=sum(n >= 4 for n in per_second),
+                detail_first_ms=1000 * times[0][1],
+                detail_worst_gap_ms=1000 * worst, detail_worst_gap_start_s=stall_start,
+                detail_worst_gap_from_scan=previous_scan, detail_worst_gap_to_scan=next_scan, ramp_scans=args.ramp_scans, idle_flush_ms=args.idle_flush_ms,
+                flush_on_idle_link_ms=args.flush_on_idle_link_ms, sender_flush_requests=requests,
+                detail_buffer_mib=args.detail_buffer_mib, detail_buffer_peak_bytes=details.peak,
                 detail_groups=len(groups), split_grid_points=args.split_grid_points,
                 compact_preview=args.compact_preview, morton_entropy=args.morton_entropy,
                 preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
@@ -327,6 +395,11 @@ if __name__ == '__main__':
     parser.add_argument('--samples', type=int, default=128)
     parser.add_argument('--chunk-segments', type=int, default=4)
     parser.add_argument('--morton-entropy', action='store_true', help='try adaptive range coding for BCC Morton gaps')
+    parser.add_argument('--detail-buffer-mib', type=int, default=0, help='compressed detail queue budget (zero keeps a single update)')
+    parser.add_argument('--flush-on-idle-link-ms', type=int, help='request an early group after this long without sending detailed data')
+    parser.add_argument('--idle-flush-ms', type=int, help='flush buffered map points when complete scans stop arriving (POSIX)')
+    parser.add_argument('--max-detail-gap-ms', type=float, help='maximum pause including startup at the detail decoder')
+    parser.add_argument('--ramp-scans', action='store_true', help='double the initial group size from one scan to the configured cap')
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--radius-mm', type=int, default=2)
     parser.add_argument('--grid-mm', type=int, default=8)
@@ -334,6 +407,7 @@ if __name__ == '__main__':
     parser.add_argument('--site-radius-mm', type=int, help='maximum displacement for alternate BCC sites (default: grid step)')
     parser.add_argument('--site-cache-mib', type=int, default=128)
     parser.add_argument('--decoded-map', type=Path, help='save detailed XYZ+tag for independent scoring')
+    parser.add_argument('--verify-map', type=Path, help='accepted XYZ+tag reference for an exact, order-independent check after replay')
     parser.add_argument('--require-channel-fit', action='store_true')
     parser.add_argument('--max-preview-p95-ms', type=float)
     add_network_options(parser)
@@ -348,6 +422,14 @@ if __name__ == '__main__':
         parser.error('invalid alternate BCC site radius')
     if args.split_grid_points is not None and not 1 <= args.split_grid_points < 2**32:
         parser.error('split-grid-points must be a positive uint32')
+    if not 0 <= args.detail_buffer_mib <= 1024:
+        parser.error('detail buffer must be between 0 and 1024 MiB')
+    if args.flush_on_idle_link_ms is not None and not 0 < args.flush_on_idle_link_ms < 2**32:
+        parser.error('expected a positive uint32 sender idle timeout')
+    if args.idle_flush_ms is not None and not 0 < args.idle_flush_ms < 2**32:
+        parser.error('expected a positive uint32 idle timeout')
+    if args.max_detail_gap_ms is not None and not 0 < args.max_detail_gap_ms < math.inf:
+        parser.error('expected a finite positive detail gap limit')
     if args.min_detail_hz is not None and not 0 < args.min_detail_hz < math.inf:
         parser.error('expected a finite positive detail rate')
     if args.min_preview_hz is not None and not 0 < args.min_preview_hz < math.inf:
@@ -356,10 +438,24 @@ if __name__ == '__main__':
         parser.error('expected a finite positive preview latency limit')
     if args.decoded_map and any(args.decoded_map.resolve() == path.resolve() or
                                 (args.decoded_map.exists() and args.decoded_map.samefile(path))
-                                for path in (args.capture, args.metadata, args.encoder, args.decoder)):
+                                for path in (args.capture, args.metadata, args.encoder, args.decoder, args.verify_map)
+                                if path is not None):
         parser.error('decoded output would overwrite an input')
-    report = run(args)
+    if args.verify_map and not args.verify_map.is_file():
+        parser.error('verification map does not exist')
+    with TemporaryDirectory() if args.verify_map and not args.decoded_map else nullcontext() as temp:
+        if temp is not None:
+            args.decoded_map = Path(temp) / 'received.xyz13'
+        report = run(args)
+        if args.verify_map:
+            binary = args.decoder.with_name('cloudquality' + args.decoder.suffix).resolve()
+            report['exact_map_check'] = score_pair(binary, args.verify_map, args.decoded_map, 0, 13)
     print(json.dumps(report, indent=2))
+    if args.verify_map:
+        check = report['exact_map_check']
+        if (check['missing'] or check['extra'] or check['reference_duplicates'] or
+                check['received_duplicates'] or check['matched'] != report['decoded_map_points']):
+            parser.exit(1, 'decoded geometry differs from the accepted map or includes duplicates\n')
     if args.require_channel_fit and report['offered_mbps'] > 2:
         parser.exit(1, 'combined traffic exceeds the 2 Mbit/s channel\n')
     if args.max_preview_p95_ms is not None and report['preview_p95_ms'] > args.max_preview_p95_ms:
@@ -368,3 +464,5 @@ if __name__ == '__main__':
         parser.exit(1, 'visible preview rate is below its configured minimum\n')
     if args.min_detail_hz is not None and report['detail_updates_hz'] < args.min_detail_hz:
         parser.exit(1, 'decoded detail rate is below its configured minimum\n')
+    if args.max_detail_gap_ms is not None and report['detail_worst_gap_ms'] > args.max_detail_gap_ms:
+        parser.exit(1, 'detail update gap exceeds the configured maximum\n')

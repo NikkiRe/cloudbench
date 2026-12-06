@@ -978,7 +978,7 @@ Decoded unpack_rounded_map(View frame) {
 }
 
 // Set flag 2 only when coding the large grid lane saves complete frame bytes.
-Bytes try_entropy_frame(Bytes frame) {
+Bytes try_entropy_frame(Bytes frame, int side_level = 1) {
     if (frame[4] != bcc_map && !has_exact_morton(frame[4])) return frame;
     const auto count = read32(frame, 12);
     if (count < 256) return frame;
@@ -996,7 +996,7 @@ Bytes try_entropy_frame(Bytes frame) {
     check(pos == key_bytes, "invalid encoder Morton lane");
     auto coded = writer.finish();
     data.erase(data.begin() + start, data.begin() + start + key_bytes);
-    auto side = compress(data, 1);
+    auto side = compress(data, side_level);
     if (header_size + 4 + side.size() + coded.size() >= frame.size()) return frame;
     frame.resize(header_size);
     frame[5] = 2;
@@ -1579,6 +1579,81 @@ Bytes MapUpdateEncoder::encode(Block block) {
     return frame;
 }
 
+namespace {
+// Restart the first key of each piece at its absolute value. Other deltas,
+// the shared origin, tags and the original point order remain unchanged.
+template<class Emit>
+void split_keys(View lane, uint32_t count, uint32_t target, Emit emit) {
+    check(lane.size() >= morton_origin_bytes + 2 * size_t(count) &&
+          lane.size() <= morton_origin_bytes + morton_max_point_bytes * size_t(count), "invalid split key lanes");
+    auto origin = lane.first(morton_origin_bytes);
+    auto keys = lane.subspan(morton_origin_bytes, lane.size() - morton_origin_bytes - count);
+    auto tags = lane.last(count);
+    size_t pos = 0;
+    uint64_t key = 0;
+    for (uint32_t begin = 0; begin < count;) {
+        const auto take = std::min(target, count - begin);
+        uint64_t first = 0;
+        size_t rest = 0;
+        for (uint32_t i = 0; i < take; ++i) {
+            const auto delta = read_key_delta(keys, pos);
+            check(delta < morton_key_limit - key && ((!begin && !i) || delta ||
+                      tags[begin + i - 1] < tags[begin + i]), "invalid split key order");
+            key += delta;
+            if (!i) { first = key; rest = pos; }
+        }
+        Bytes part(origin.begin(), origin.end());
+        append_key_delta(part, first);
+        part.insert(part.end(), keys.begin() + rest, keys.begin() + pos);
+        part.insert(part.end(), tags.begin() + begin, tags.begin() + begin + take);
+        begin += take;
+        emit(part, take, begin == count);
+    }
+    check(pos == keys.size(), "extra split Morton keys");
+}
+
+// Keep a 4 mm block intact so its local offsets never need a second origin.
+template<class Emit>
+void split_blocks(View lane, uint32_t count, uint32_t target, Emit emit) {
+    const auto points_size = 2 * size_t(count);
+    check(lane.size() >= morton_block_prefix_size + points_size, "invalid split block size");
+    const auto dsize = read32(lane, 12), lsize = read32(lane, 16);
+    check(uint64_t(dsize) + lsize == lane.size() - morton_block_prefix_size - points_size,
+          "invalid split block lanes");
+    auto deltas = lane.subspan(morton_block_prefix_size, dsize);
+    auto lengths = lane.subspan(morton_block_prefix_size + dsize, lsize);
+    auto locals = lane.subspan(lane.size() - points_size, count), tags = lane.last(count);
+    size_t dp = 0, lp = 0;
+    uint64_t block = 0;
+    for (uint32_t begin = 0; begin < count;) {
+        uint32_t take = 0;
+        const auto lstart = lp;
+        size_t rest = 0;
+        uint64_t first = 0;
+        do {
+            const auto d = read_key_delta(deltas, dp), n = read_key_delta(lengths, lp);
+            check(((!begin && !take) || d) && d < (morton_key_limit >> morton_local_bits) - block &&
+                  n && n <= count - begin - take, "invalid split block");
+            block += d;
+            if (!take) { first = block; rest = dp; }
+            take += static_cast<uint32_t>(n);
+        } while (take < target && take < count - begin);
+        Bytes part(lane.begin(), lane.begin() + morton_origin_bytes);
+        append32(part, 0);
+        append32(part, lp - lstart);
+        append_key_delta(part, first);
+        part.insert(part.end(), deltas.begin() + rest, deltas.begin() + dp);
+        put32(part, 12, part.size() - morton_block_prefix_size);
+        part.insert(part.end(), lengths.begin() + lstart, lengths.begin() + lp);
+        for (View v : {locals, tags})
+            part.insert(part.end(), v.begin() + begin, v.begin() + begin + take);
+        emit(part, take);
+        begin += take;
+    }
+    check(dp == deltas.size() && lp == lengths.size(), "extra split blocks");
+}
+} // namespace
+
 void split_map_update(View frame, uint32_t target, const std::function<void(View)> &emit) {
     check(target && frame_size(frame) == frame.size() && read32(frame, 8) == map_stride,
           "invalid map split request");
@@ -1593,48 +1668,61 @@ void split_map_update(View frame, uint32_t target, const std::function<void(View
     const auto data = frame[5] == 2 ? expand_entropy(payload, count, maximum) :
                       expand(payload, compact_rounded_prefix_size, maximum);
     const auto step = read32(data, 0), n = read32(data, 4), size = read32(data, 8);
-    check(step && step <= grid_limit && !(step % 2) && n <= count &&
+    check(step && step <= grid_limit && !(step % 2) && n <= count && bool(n) == bool(size) &&
               size <= data.size() - compact_rounded_prefix_size, "invalid split grid");
-    if (n <= target) { emit(frame); return; }
-    check(size >= morton_origin_bytes + 2 * size_t(n) &&
-              size <= morton_origin_bytes + morton_max_point_bytes * size_t(n), "invalid split grid lanes");
-    const auto grid = View(data).subspan(compact_rounded_prefix_size, size);
-    const auto origin = grid.first(morton_origin_bytes);
-    const auto keys = grid.subspan(morton_origin_bytes, size - morton_origin_bytes - n);
-    const auto tags = grid.last(n);
-    const auto exact = View(data).subspan(compact_rounded_prefix_size + size);
-    size_t pos = 0;
-    uint64_t key = 0;
-    for (uint32_t begin = 0; begin < n;) {
-        const auto take = std::min(target, n - begin);
-        const auto last = take == n - begin;
-        uint64_t first_key = 0;
-        size_t rest = 0;
-        for (uint32_t i = 0; i < take; ++i) {
-            const auto delta = read_key_delta(keys, pos);
-            check(delta < morton_key_limit - key && ((!begin && !i) || delta ||
-                      tags[begin + i - 1] < tags[begin + i]), "invalid split key order");
-            key += delta;
-            if (!i) { first_key = key; rest = pos; }
-        }
+    const auto tail_count = count - n;
+    const bool separate = tail_count >= 2ULL * target;
+    if (n <= target && !separate) { emit(frame); return; }
+    auto tail = View(data).subspan(compact_rounded_prefix_size + size);
+    if (n) split_keys(View(data).subspan(compact_rounded_prefix_size, size), n, target,
+            [&](View lane, uint32_t take, bool last) {
         Bytes part;
         append32(part, step);
         append32(part, take);
-        append32(part, 0);
-        part.insert(part.end(), origin.begin(), origin.end());
-        append_key_delta(part, first_key);
-        part.insert(part.end(), keys.begin() + rest, keys.begin() + pos);
-        part.insert(part.end(), tags.begin() + begin, tags.begin() + begin + take);
-        put32(part, 8, part.size() - compact_rounded_prefix_size);
-        if (last) part.insert(part.end(), exact.begin(), exact.end());
-        const auto records = take + (last ? count - n : 0);
-        auto piece = make_frame(compress(part, 1), last ? method : bcc_map, false,
+        append32(part, lane.size());
+        part.insert(part.end(), lane.begin(), lane.end());
+        const auto keep = last && !separate;
+        if (keep) part.insert(part.end(), tail.begin(), tail.end());
+        const auto records = take + (keep ? tail_count : 0);
+        const int level = keep && tail_count ? 5 : 1;
+        auto piece = make_frame(compress(part, level), keep ? method : bcc_map, false,
                                 map_stride, records, records);
-        if (frame[5] == 2) piece = try_entropy_frame(std::move(piece));
+        if (frame[5] == 2) piece = try_entropy_frame(std::move(piece), level);
         emit(piece);
+    });
+    if (!separate) return;
+    uint32_t floats = tail_count;
+    if (has_exact_morton(method)) {
+        check(tail.size() >= exact_morton_prefix_size, "missing split exception prefix");
+        const auto m = read32(tail, 0), bytes = read32(tail, 4);
+        tail = tail.subspan(exact_morton_prefix_size);
+        check(m && m <= floats && bytes <= tail.size(), "invalid split exception size");
+        auto lane = tail.first(bytes);
+        if (method == bcc_exceptions_map) {
+            split_keys(lane, m, target, [&](View part, uint32_t take, bool) {
+                emit(make_frame(compress(part, 5), morton_map, false, map_stride, take, take));
+            });
+        } else {
+            split_blocks(lane, m, target, [&](View block, uint32_t take) {
+                Bytes part;
+                for (auto v : {step, 0u, 0u, take, uint32_t(block.size())}) append32(part, v);
+                part.insert(part.end(), block.begin(), block.end());
+                emit(make_frame(compress(part, 5), bcc_blocks_map, false, map_stride, take, take));
+            });
+        }
+        floats -= m;
+        tail = tail.subspan(bytes);
+    }
+    check(tail.size() == size_t(floats) * map_stride, "invalid split float lane");
+    const auto raw = transform(tail, map_stride, true);
+    for (uint32_t begin = 0; begin < floats;) {
+        const auto take = std::min(target, floats - begin);
+        auto records = View(raw).subspan(size_t(begin) * map_stride, size_t(take) * map_stride);
+        Bytes part;
+        append32(part, step); append32(part, 0); append32(part, 0);
+        emit(make_frame(compress_exact_tail(part, records), bcc_map, false, map_stride, take, take));
         begin += take;
     }
-    check(pos == keys.size(), "extra split Morton keys");
 }
 
 Decoded decode_map_update(View frame) {

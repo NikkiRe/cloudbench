@@ -158,7 +158,8 @@ class MapUpdateEncoder {
 };
 Decoded decode_map_update(View frame);
 // Divide the ordered BCC grid lane into independently decodable map updates.
-// The last update keeps the exact exception lanes. Other formats pass through.
+// Large exception lanes are split too, keeping each occupied 4 mm block intact.
+// Other formats pass through. The concatenated decoded records keep their order.
 // The view passed to emit is valid only for the duration of the callback.
 void split_map_update(View frame, std::uint32_t grid_points, const std::function<void(View)> &emit);
 

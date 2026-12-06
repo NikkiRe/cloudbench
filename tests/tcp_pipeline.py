@@ -33,8 +33,28 @@ def send_over_tcp(wire, decoder):
 
 def run(converter, paced_replay, encoder, decoder, scorer):
     sys.path.insert(0, str(Path(converter).resolve().parent))
-    from preview_transport import PREVIEW, PREVIEW_MM, pack_preview, unpack_preview
+    from queue import Empty, Full
+    from preview_transport import DetailQueue, PREVIEW, PREVIEW_MM, pack_preview, unpack_preview
 
+    bounded = DetailQueue(8)
+    bounded.put((b'12',), 0)
+    bounded.put((b'123456',), 0)
+    try:
+        bounded.put((b'X',), 0)
+    except Full:
+        pass
+    else:
+        raise AssertionError('queue exceeded byte budget')
+    assert bounded.peak == 8 and bounded.get_nowait() == (b'12',)
+    assert bounded.get_nowait() == (b'123456',) and bounded.empty()
+    bounded.put((b'x' * 12,), 0)
+    assert bounded.peak == 12 and len(bounded.get_nowait()[0]) == 12
+    try:
+        bounded.get_nowait()
+    except Empty:
+        pass
+    else:
+        raise AssertionError('empty queue yielded a record')
     regular = b''.join(XYZ_TAG.pack(i/1000, -i/1000, 0.125, i % 4) for i in range(256))
     kind, packed = pack_preview(regular)
     assert kind == PREVIEW_MM and len(packed) < len(regular)
@@ -98,6 +118,28 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         assert progressive['detail_frames'] > progressive['detail_groups'] == preview['detail_frames']
         assert progressive['detail_updates_hz'] >= 4
         assert split_file.read_bytes() == subprocess.check_output([decoder, 'decode', 'map'], input=trace.stdout)
+        gap_command = [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
+                       capture, metadata, '--samples', '48', '--scans-per-frame', '3', '--pipeline',
+                       '--timestamp-field', 'log_ns', '--ramp-scans', '--split-grid-points', '5',
+                       '--flush-on-idle-link-ms', '1', '--detail-buffer-mib', '1']
+        if sys.platform != 'win32':
+            gap_command += ['--idle-flush-ms', '250']
+        gap = json.loads(subprocess.check_output([*gap_command, '--max-detail-gap-ms', '5000',
+                                                  '--verify-map', split_file], timeout=10))
+        assert gap['exact_map_check']['matched'] == gap['decoded_map_points']
+        wrong = work / 'wrong.xyz13'
+        wrong.write_bytes(split_file.read_bytes()[:-13])
+        invalid = subprocess.run([*gap_command, '--verify-map', wrong], capture_output=True, timeout=10)
+        assert invalid.returncode and b'decoded geometry differs' in invalid.stderr
+        before = split_file.read_bytes()
+        invalid = subprocess.run([*gap_command, '--verify-map', split_file, '--decoded-map', split_file],
+                                 capture_output=True, timeout=10)
+        assert invalid.returncode and split_file.read_bytes() == before
+        assert 0 < gap['detail_buffer_peak_bytes'] <= 1024**2 and gap['flush_on_idle_link_ms'] == 1
+        assert gap['ramp_scans'] and gap['detail_worst_gap_ms'] >= gap['detail_first_ms'] > 0
+        assert gap['detail_worst_gap_to_scan'] >= gap['detail_worst_gap_from_scan']
+        rejected = subprocess.run([*gap_command, '--max-detail-gap-ms', '0.00001'], capture_output=True, timeout=10)
+        assert rejected.returncode and b'gap exceeds' in rejected.stderr
         received.write_bytes(send_over_tcp(wire, decoder))
         output = subprocess.check_output(
             [scorer, 'tagged', reference, received, '0.00434'], timeout=5, text=True)

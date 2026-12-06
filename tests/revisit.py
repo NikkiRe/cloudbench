@@ -90,6 +90,22 @@ def check_entropy():
             pos = end
         assert pieces > 4 and recovered == subprocess.check_output(decoder, input=original)
         assert subprocess.check_output([stream, 'split', 'map', '10000'], input=original) == original
+    # Mixed integer and off-grid exceptions exercise both exact Morton layouts
+    # and the byte-exact float tail. Each independent part keeps decode order.
+    dense = [((i // 12) * .1 + (i % 12) * .001 + (.00003 if i % 7 == 0 else 0),
+              .001, .001, 7) for i in range(6000)]
+    for mode in ('--bcc', '--bcc-compact', '--bcc-blocks'):
+        original = subprocess.check_output([revisit, '13', '0', '24', '1', mode],
+                                           input=framed([dense]))
+        split = subprocess.check_output([stream, 'split', 'map', '80'], input=original)
+        pos = pieces = 0
+        while pos < len(split):
+            count = int.from_bytes(split[pos + 12:pos + 16], 'little')
+            assert 0 < count <= 160
+            pos += 24 + int.from_bytes(split[pos + 20:pos + 24], 'little')
+            pieces += 1
+        assert pos == len(split) and pieces > 10
+        assert subprocess.check_output(decoder, input=split) == subprocess.check_output(decoder, input=original)
     assert subprocess.run([stream, 'split', 'map', '0'], input=new, capture_output=True).returncode
     tiny = framed([sample[:3]])
     assert subprocess.check_output([*args, '--morton-entropy'], input=tiny) == subprocess.check_output(args, input=tiny)
@@ -288,22 +304,23 @@ if os.name == 'posix':
     # A slow partial scan must not hold an earlier complete scan in memory
     # beyond the flush deadline. After the rest arrives both frames decode.
     next_scan = framed([points(1.0)])
-    with subprocess.Popen([revisit, '13', '3', '0', '8', '25'],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-        try:
-            child.stdin.write(framed([points(0.0)]) + next_scan[:6])
-            child.stdin.flush()
-            assert select.select([child.stdout], [], [], 5)[0]
-            prefix = child.stdout.read(24)
-            body = child.stdout.read(int.from_bytes(prefix[20:24], 'little'))
-            assert decode(prefix + body) == set(points(0.0))
-            child.stdin.write(next_scan[6:])
-            child.stdin.close()
-            assert decode(child.stdout.read()) == set(points(1.0))
-            assert not child.wait(timeout=5)
-        finally:
-            if child.poll() is None:
-                child.kill()
+    for flags in (['25'], ['--idle-flush-ms=25'], ['2500', '--idle-flush-ms=25']):
+        with subprocess.Popen([revisit, '13', '3', '0', '8', *flags],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                child.stdin.write(framed([points(0.0)]) + next_scan[:6])
+                child.stdin.flush()
+                assert select.select([child.stdout], [], [], 5)[0]
+                prefix = child.stdout.read(24)
+                body = child.stdout.read(int.from_bytes(prefix[20:24], 'little'))
+                assert decode(prefix + body) == set(points(0.0))
+                child.stdin.write(next_scan[6:])
+                child.stdin.close()
+                assert decode(child.stdout.read()) == set(points(1.0))
+                assert not child.wait(timeout=5)
+            finally:
+                if child.poll() is None:
+                    child.kill()
 
 for malformed in (b'\x01', count.pack(1), count.pack(2**32 - 1),
                   framed([points(float('inf'))])):
@@ -322,6 +339,25 @@ assert early.stderr.splitlines() == [b'frame 0 1 1', b'frame 1 3 4',
 assert decode(early.stdout) == decode(normal.stdout) == set(points(0, *range(2, 9)))
 assert subprocess.run([*startup_command, '--first-frame-scans=4'], input=startup,
                       capture_output=True).returncode
+
+for extra in ([], ['--pipeline']):
+    ramp = subprocess.run([*startup_command, '--ramp-scans', *extra], input=startup,
+                          capture_output=True, check=True)
+    assert [int(e.split()[-1]) for e in ramp.stderr.splitlines()] == [1, 3, 7, 9]
+    assert decode(ramp.stdout) == decode(normal.stdout)
+for flags in (['--ramp-scans', '--first-frame-scans=1'], ['--idle-flush-ms=0']):
+    assert subprocess.run([*startup_command, *flags], input=startup, capture_output=True).returncode
+
+# Flush hints never change the scan count, even when repeated or following
+# a genuinely empty scan. An unnegotiated marker remains an oversized count.
+marker = count.pack(0xffffffff)
+hinted = marker + framed([points(1), []]) + marker * 2 + framed([points(2), points(3)])
+for opts in ([], ['--pipeline']):
+    output = subprocess.run([revisit, '13', '0', '0', '10', '--frame-events=scan',
+                             '--flush-markers', *opts], input=hinted, capture_output=True, check=True)
+    assert output.stderr.splitlines() == [b'frame 0 1 2', b'frame 1 3 4']
+    assert decode(output.stdout) == set(points(1, 2, 3))
+assert subprocess.run([revisit, '13', '0', '0', '10'], input=hinted, capture_output=True).returncode
 
 variable = framed([points(0, 1), points(2, 3), [], points(4), points(5, 6), points(7)])
 point_flush = subprocess.run([revisit, '13', '0', '0', '6', '--flush-points=3', '--frame-events=scan'],
