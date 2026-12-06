@@ -71,7 +71,7 @@ class DedupCodec final : public Codec {
     Decoded decode(View) const override;
 };
 
-enum class MapPacking { millimeter, morton, morton_bcc, morton_bcc_compact };
+enum class MapPacking { millimeter, morton, morton_bcc, morton_bcc_compact, morton_bcc_blocks };
 
 // One encoder per ordered map stream. Positions must already share a frame.
 // Input is packed XYZ+tag (13 bytes) or packed Livox (19 bytes). Output is a

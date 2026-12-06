@@ -83,6 +83,9 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         assert compact['bcc_compact'] and compact['quality']['matched'] == len(expected)
         assert compact['first_frame_scans'] == 1 and compact['first_frame_ms'] > 0
         assert compact['flush_points'] == 8 and compact['p95_from_scan_ready_ms'] > 0
+        blocks = json.loads(subprocess.check_output(
+            [*paced, '--grid-mm', '14', '--bcc-blocks', '--tolerance-m', '0.008'], timeout=5))
+        assert blocks['bcc_blocks'] and blocks['quality']['matched'] == len(expected)
         rejected = subprocess.run(paced, capture_output=True, timeout=5, text=True)
         assert rejected.returncode == 1 and 'collision_fraction' in rejected.stderr
         assert json.loads(rejected.stdout)['quality']['missing'] > 0

@@ -324,6 +324,30 @@ def check_bcc_compact_exceptions():
     output = subprocess.check_output(decode, input=compact)
     assert records(output) == records(subprocess.check_output(decode, input=baseline))
     assert XYZ_TAG.pack(*signed_zero) in records(output)
+    assert subprocess.check_output([STREAM, 'encode', 'map-bcc-blocks', *layout], input=data) == compact
+
+
+def check_bcc_blocks():
+    rng = random.Random(7405)
+    points = [(x / 1000, y / 1000, (2 * x + y % 5 + rng.randrange(3)) / 1000, 7)
+              for x in range(-110, 110, 2) for y in range(-110, 110, 2)]
+    signed_zero = (-0.0, 0.0012345, 0.0015678, 7)
+    points.append(signed_zero)
+    rng.shuffle(points)
+    points.insert(0, (0.0, 0.0, 0.0, 7))
+    layout = ['13', str(len(points)), '14']
+    data = tagged(points)
+    compact = subprocess.check_output([STREAM, 'encode', 'map-bcc-compact', *layout], input=data)
+    blocks = subprocess.check_output([STREAM, 'encode', 'map-bcc-blocks', *layout], input=data)
+    assert compact[4] == 9 and blocks[4] == 11 and len(blocks) < len(compact)
+    decode = [STREAM, 'decode', 'map']
+    expected = subprocess.check_output(decode, input=compact)
+    output = subprocess.check_output(decode, input=blocks)
+    records = lambda blob: sorted(blob[pos:pos + 13] for pos in range(0, len(blob), 13))
+    assert records(output) == records(expected)
+    assert XYZ_TAG.pack(*signed_zero) in records(output)
+    assert subprocess.check_output(decode, input=compact + blocks) == expected + output
+    assert subprocess.run(decode, input=blocks[:-1], capture_output=True).returncode
 
 
 def check_signed_zero_representative():
@@ -347,4 +371,5 @@ if __name__ == '__main__':
     check_fused_replay()
     check_bcc()
     check_bcc_compact_exceptions()
+    check_bcc_blocks()
     check_signed_zero_representative()

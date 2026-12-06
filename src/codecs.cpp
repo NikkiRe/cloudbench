@@ -17,7 +17,7 @@ constexpr unsigned header_size = 24;
 constexpr unsigned limit = 64 * 1024 * 1024;
 enum Method : std::uint8_t {
     raw, zstd, delta, dedup, millimeter, morton_map, rounded_map,
-    compact_rounded_map, bcc_map, bcc_exceptions_map, livox_ray = 10
+    compact_rounded_map, bcc_map, bcc_exceptions_map, livox_ray = 10, bcc_blocks_map = 11
 };
 bool grid_method(unsigned method) { return method == millimeter || method == livox_ray; }
 void check(bool valid, const char *message) {
@@ -335,6 +335,10 @@ constexpr uint32_t morton_axis_limit = 1u << 21;
 constexpr uint64_t morton_key_limit = uint64_t{1} << 63;
 constexpr size_t morton_origin_bytes = 12;
 constexpr size_t morton_max_point_bytes = 10; // Up to 9 for the key delta, one tag.
+constexpr int32_t morton_block_edge = 4;
+constexpr unsigned morton_local_bits = 6;
+constexpr uint64_t morton_local_mask = (uint64_t{1} << morton_local_bits) - 1;
+constexpr size_t morton_block_prefix_size = morton_origin_bytes + 8;
 constexpr size_t rounded_prefix_size = 8;
 constexpr size_t compact_rounded_prefix_size = 12;
 constexpr size_t compact_rounded_point_limit = 2048;
@@ -378,7 +382,7 @@ uint64_t read_key_delta(View data, size_t &position) {
 
 // Store a shared integer origin, increasing Morton keys as deltas, and a
 // separate tag lane. Out-of-grid coordinates use the existing exact codec.
-Bytes morton_data(View records, int32_t step, bool bcc = false) {
+Bytes morton_data(View records, int32_t step, bool bcc = false, bool blocks = false) {
     if (records.empty())
         return {};
     struct Entry {
@@ -417,14 +421,19 @@ Bytes morton_data(View records, int32_t step, bool bcc = false) {
         entries.push_back({.xy = {xyz[0], xyz[1]}, .z = xyz[2], .tag = records[pos + 12],
                            .shifted = phase != 0});
     }
+    if (blocks) {
+        for (auto &coordinate : origin)
+            coordinate = coordinate / morton_block_edge - (coordinate % morton_block_edge < 0);
+    }
     for (auto &entry : entries) {
         const std::array xyz{entry.xy[0], entry.xy[1], entry.z};
         uint64_t key = 0;
         for (size_t axis = 0; axis < 3; ++axis) {
-            const auto coordinate = uint32_t(xyz[axis] - origin[axis]);
+            const auto base = blocks ? origin[axis] * morton_block_edge : origin[axis];
+            const auto coordinate = uint32_t(xyz[axis] - base);
             if (coordinate >= morton_axis_limit)
                 return {};
-            key |= spread_bits(coordinate) << axis;
+            key |= spread_bits(coordinate) << (blocks ? 2 - axis : axis);
         }
         if (bcc && key >= morton_key_limit / 2)
             return {};
@@ -435,13 +444,40 @@ Bytes morton_data(View records, int32_t step, bool bcc = false) {
     });
     Bytes data;
     data.reserve(morton_origin_bytes + 4 * count);
-    for (auto coordinate : origin)
-        append32(data, uint32_t(coordinate));
-    uint64_t last = 0;
-    for (const auto &entry : entries) {
-        const auto key = entry.key;
-        append_key_delta(data, key - last);
-        last = key;
+    for (size_t axis = 0; axis < 3; ++axis)
+        append32(data, uint32_t(origin[blocks ? 2 - axis : axis]));
+    if (blocks) {
+        // A 4 mm cube is six low Morton bits. Store its address once and
+        // restart the one-byte local deltas at each occupied cube.
+        Bytes block_deltas, lengths, local;
+        local.reserve(count);
+        uint64_t last = 0;
+        for (size_t first = 0; first < count;) {
+            const auto block = entries[first].key >> morton_local_bits;
+            append_key_delta(block_deltas, block - last);
+            last = block;
+            auto previous = block << morton_local_bits;
+            auto end = first;
+            do {
+                const auto key = entries[end++].key;
+                local.push_back(key - previous);
+                previous = key;
+            } while (end < count && (entries[end].key >> morton_local_bits) == block);
+            append_key_delta(lengths, end - first);
+            first = end;
+        }
+        append32(data, block_deltas.size());
+        append32(data, lengths.size());
+        data.insert(data.end(), block_deltas.begin(), block_deltas.end());
+        data.insert(data.end(), lengths.begin(), lengths.end());
+        data.insert(data.end(), local.begin(), local.end());
+    } else {
+        uint64_t last = 0;
+        for (const auto &entry : entries) {
+            const auto key = entry.key;
+            append_key_delta(data, key - last);
+            last = key;
+        }
     }
     for (const auto &entry : entries)
         data.push_back(entry.tag);
@@ -503,6 +539,57 @@ Decoded unpack_morton_data(View data, uint32_t count, int32_t step, bool bcc = f
     }
     check(position == keys.size(), "extra Morton deltas");
     return {std::move(records), map_stride, count};
+}
+
+Bytes unpack_morton_blocks(View data, uint32_t count) {
+    const auto point_bytes = 2 * size_t(count);
+    check(data.size() >= morton_block_prefix_size + point_bytes, "invalid Morton block data size");
+    std::array<int32_t, 3> origin;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        origin[axis] = std::bit_cast<int32_t>(read32(data, axis * 4));
+        check(origin[axis] >= -grid_limit / morton_block_edge &&
+              origin[axis] <= grid_limit / morton_block_edge, "invalid Morton block origin");
+    }
+    const auto deltas_size = read32(data, morton_origin_bytes);
+    const auto lengths_size = read32(data, morton_origin_bytes + 4);
+    const auto block_bytes = data.size() - morton_block_prefix_size - point_bytes;
+    check(deltas_size <= block_bytes && lengths_size == block_bytes - deltas_size,
+          "invalid Morton block lanes");
+    const auto deltas = data.subspan(morton_block_prefix_size, deltas_size);
+    const auto lengths = data.subspan(morton_block_prefix_size + deltas_size, lengths_size);
+    const auto offsets = data.subspan(data.size() - point_bytes, count);
+    const auto tags = data.last(count);
+
+    Bytes records;
+    records.reserve(size_t(count) * map_stride);
+    constexpr auto block_limit = morton_key_limit >> morton_local_bits;
+    uint64_t block = 0;
+    size_t i = 0, delta_pos = 0, length_pos = 0;
+    while (i < count) {
+        const auto delta = read_key_delta(deltas, delta_pos);
+        check((!i || delta) && delta < block_limit - block, "invalid Morton block delta");
+        block += delta;
+        const auto length = read_key_delta(lengths, length_pos);
+        check(length && length <= count - i, "invalid Morton block point count");
+        std::array<int64_t, 3> base;
+        for (size_t axis = 0; axis < 3; ++axis)
+            base[axis] = (int64_t(origin[axis]) + compact_bits(block >> axis)) * morton_block_edge;
+        const auto first = i;
+        unsigned local = 0;
+        for (; i < first + length; ++i) {
+            local += offsets[i];
+            check(local <= morton_local_mask && (i == first || offsets[i] || tags[i - 1] < tags[i]),
+                  "invalid Morton block point order");
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const auto coordinate = base[2 - axis] + compact_bits(local >> (2 - axis));
+                check(coordinate >= -grid_limit && coordinate <= grid_limit, "invalid Morton block coordinate");
+                append32(records, std::bit_cast<uint32_t>(from_mm(int32_t(coordinate))));
+            }
+            records.push_back(tags[i]);
+        }
+    }
+    check(delta_pos == deltas.size() && length_pos == lengths.size(), "extra Morton blocks");
+    return records;
 }
 
 Decoded unpack_morton_map(View frame, int32_t step = 1) {
@@ -600,11 +687,17 @@ constexpr size_t exact_morton_prefix_size = 8;
 constexpr size_t float_order_min_points = 128;
 
 bool uses_bcc(MapPacking packing) {
-    return packing == MapPacking::morton_bcc || packing == MapPacking::morton_bcc_compact;
+    return packing == MapPacking::morton_bcc || packing == MapPacking::morton_bcc_compact ||
+           packing == MapPacking::morton_bcc_blocks;
 }
 
-size_t compact_rounded_maximum(size_t count, bool exact_morton = false) {
-    const auto extra = exact_morton ? exact_morton_prefix_size + morton_origin_bytes : 0;
+bool has_exact_morton(unsigned method) {
+    return method == bcc_exceptions_map || method == bcc_blocks_map;
+}
+
+size_t compact_rounded_maximum(size_t count, unsigned method) {
+    const auto origin_size = method == bcc_blocks_map ? morton_block_prefix_size : morton_origin_bytes;
+    const auto extra = has_exact_morton(method) ? exact_morton_prefix_size + origin_size : 0;
     return compact_rounded_prefix_size + morton_origin_bytes + count * map_stride + extra;
 }
 
@@ -660,14 +753,15 @@ Bytes compress_ordered_floats(Bytes &prefix, View records) {
 
 // Try a millimeter Morton lane and keep arbitrary floats in a byte-exact lane.
 // If no point matches the millimeter grid, the float lane can still be sorted.
-Bytes compress_split_exceptions(Bytes &prefix, View records, Bytes &fallback) {
+std::pair<Bytes, Method> compress_split_exceptions(Bytes &prefix, View records, Bytes &fallback,
+                                                   bool try_blocks) {
     if (records.empty())
         return {};
     auto millimeter = morton_data(records, 1);
-    size_t millimeter_count = records.size() / map_stride;
+    View integer_records = records;
+    Bytes integer_points;
     Bytes floating;
     if (millimeter.empty()) {
-        Bytes integer_points;
         for (size_t pos = 0; pos < records.size(); pos += map_stride) {
             const auto row = records.subspan(pos, map_stride);
             int32_t mm;
@@ -687,16 +781,31 @@ Bytes compress_split_exceptions(Bytes &prefix, View records, Bytes &fallback) {
         millimeter = morton_data(integer_points, 1);
         if (millimeter.empty())
             return {};
-        millimeter_count = integer_points.size() / map_stride;
+        integer_records = integer_points;
     }
-    append32(prefix, millimeter_count);
-    append32(prefix, millimeter.size());
-    prefix.insert(prefix.end(), millimeter.begin(), millimeter.end());
-    auto payload = compress_exact_tail(prefix, floating);
-    auto ordered = compress_ordered_floats(prefix, floating);
-    if (!ordered.empty() && ordered.size() < payload.size())
-        return ordered;
-    return payload;
+    const auto millimeter_count = integer_records.size() / map_stride;
+    const auto prefix_size = prefix.size();
+    const auto pack_lane = [&](View lane) {
+        prefix.resize(prefix_size);
+        append32(prefix, millimeter_count);
+        append32(prefix, lane.size());
+        prefix.insert(prefix.end(), lane.begin(), lane.end());
+        auto payload = compress_exact_tail(prefix, floating);
+        auto ordered = compress_ordered_floats(prefix, floating);
+        if (!ordered.empty() && ordered.size() < payload.size())
+            return ordered;
+        return payload;
+    };
+    auto payload = pack_lane(millimeter);
+    if (try_blocks && millimeter_count >= 128) {
+        auto blocks = morton_data(integer_records, 1, false, true);
+        if (!blocks.empty()) {
+            auto candidate = pack_lane(blocks);
+            if (candidate.size() < payload.size())
+                return {std::move(candidate), bcc_blocks_map};
+        }
+    }
+    return {std::move(payload), bcc_exceptions_map};
 }
 
 Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking packing) {
@@ -725,10 +834,11 @@ Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking 
     append32(data, grid.size());
     data.insert(data.end(), grid.begin(), grid.end());
     auto payload = compress_exact_tail(data, remainder);
-    if (packing == MapPacking::morton_bcc_compact) {
-        auto split = compress_split_exceptions(data, remainder, payload);
+    const auto try_blocks = packing == MapPacking::morton_bcc_blocks;
+    if (packing == MapPacking::morton_bcc_compact || try_blocks) {
+        auto [split, method] = compress_split_exceptions(data, remainder, payload, try_blocks);
         if (!split.empty() && split.size() < payload.size())
-            return make_frame(split, bcc_exceptions_map, false, map_stride, count, count);
+            return make_frame(split, method, false, map_stride, count, count);
     }
     return make_frame(payload, bcc ? bcc_map : compact_rounded_map, false, map_stride, count, count);
 }
@@ -767,10 +877,10 @@ Decoded unpack_rounded_map(View frame) {
 
 Decoded unpack_compact_rounded_map(View frame) {
     const auto count = read32(frame, 12);
-    const auto exact_morton = frame[4] == bcc_exceptions_map;
+    const auto exact_morton = has_exact_morton(frame[4]);
     const auto bcc = frame[4] == bcc_map || exact_morton;
     const auto data = expand(frame.subspan(header_size), compact_rounded_prefix_size,
-                             compact_rounded_maximum(count, exact_morton));
+                             compact_rounded_maximum(count, frame[4]));
     const auto step = read32(data, 0), grid_count = read32(data, 4), grid_size = read32(data, 8);
     const auto body_size = data.size() - compact_rounded_prefix_size;
     check(step && step <= grid_limit && (!bcc || !(step % 2)) &&
@@ -799,7 +909,8 @@ Decoded unpack_compact_rounded_map(View frame) {
     }
     if (exact_count) {
         records.reserve(size_t(count) * map_stride);
-        auto exact = unpack_morton_data(exact_keys, exact_count, 1).records;
+        auto exact = frame[4] == bcc_blocks_map ? unpack_morton_blocks(exact_keys, exact_count) :
+                     unpack_morton_data(exact_keys, exact_count, 1).records;
         records.insert(records.end(), exact.begin(), exact.end());
     }
     if (!remainder.empty()) {
@@ -834,7 +945,7 @@ size_t free_slot(std::span<const uint32_t> hashes, uint32_t hash) noexcept {
 } // namespace
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
-              f[2] == 'D' && f[3] == 1 && f[4] <= livox_ray &&
+              f[2] == 'D' && f[3] == 1 && f[4] <= bcc_blocks_map &&
               (f[5] == 0 || (grid_method(f[4]) && f[5] == 1)) && !f[6] &&
               !f[7],
           "bad frame header");
@@ -856,8 +967,8 @@ size_t frame_size(View f) {
               "invalid rounded map frame dimensions");
         return header_size + bytes;
     }
-    if (f[4] == compact_rounded_map || f[4] == bcc_map || f[4] == bcc_exceptions_map) {
-        const auto maximum = compact_rounded_maximum(n, f[4] == bcc_exceptions_map);
+    if (f[4] == compact_rounded_map || f[4] == bcc_map || has_exact_morton(f[4])) {
+        const auto maximum = compact_rounded_maximum(n, f[4]);
         check(stride == map_stride && n && n == k && n <= limit / map_stride &&
                   bytes && bytes <= ZSTD_compressBound(maximum),
               "invalid compact rounded map frame dimensions");
@@ -1180,7 +1291,7 @@ Decoded decode_map_update(View frame) {
           "invalid map frame layout");
     if (frame[4] == rounded_map)
         return unpack_rounded_map(frame);
-    if (frame[4] == compact_rounded_map || frame[4] == bcc_map || frame[4] == bcc_exceptions_map)
+    if (frame[4] == compact_rounded_map || frame[4] == bcc_map || has_exact_morton(frame[4]))
         return unpack_compact_rounded_map(frame);
     if (frame[4] == morton_map)
         return unpack_morton_map(frame);

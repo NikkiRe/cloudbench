@@ -79,7 +79,9 @@ def replay(args, counts, timing, restored):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
         encode.append(f'--align-range-mm={args.align_range_mm}')
-    if args.bcc:
+    if args.bcc_blocks:
+        encode.append('--bcc-blocks')
+    elif args.bcc:
         encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
     decode = [args.cloudstream, 'decode', 'map']
     total = ends[-1]
@@ -140,7 +142,7 @@ def replay(args, counts, timing, restored):
     return {
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
-        'bcc_compact': args.bcc_compact,
+        'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
@@ -193,6 +195,8 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--bcc-blocks', action='store_true',
+                        help='also try packing exact millimeter exceptions in 4 mm blocks')
     parser.add_argument('--scans-per-frame', type=int, default=8)
     parser.add_argument('--first-frame-scans', type=int,
                         help='send the first update after this many scans, then finish the usual group')
@@ -217,6 +221,7 @@ def main():
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
+    args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)
     channel_bps = args.channel_mbps * 1e6
