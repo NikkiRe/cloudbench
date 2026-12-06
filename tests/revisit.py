@@ -76,6 +76,20 @@ def check_entropy():
     new_mixed = subprocess.check_output([*args, '--morton-entropy'], input=mixed)
     assert new_mixed[5] == 2
     assert subprocess.check_output(decoder, input=new_mixed) == subprocess.check_output(decoder, input=old_mixed)
+    for original in (old, new, old_mixed, new_mixed):
+        splitter = [stream, 'split', 'map', '513']
+        split = subprocess.check_output(splitter, input=original)
+        pos = pieces = 0
+        recovered = bytearray()
+        while pos < len(split):
+            end = pos + 24 + int.from_bytes(split[pos+20:pos+24], 'little')
+            assert end <= len(split)
+            recovered.extend(subprocess.check_output(decoder, input=split[pos:end]))
+            pieces += 1
+            pos = end
+        assert pieces > 4 and recovered == subprocess.check_output(decoder, input=original)
+        assert subprocess.check_output([stream, 'split', 'map', '10000'], input=original) == original
+    assert subprocess.run([stream, 'split', 'map', '0'], input=new, capture_output=True).returncode
     tiny = framed([sample[:3]])
     assert subprocess.check_output([*args, '--morton-entropy'], input=tiny) == subprocess.check_output(args, input=tiny)
     # The logical dimensions, side length, range prefix and exact termination
@@ -89,6 +103,26 @@ def check_entropy():
     assert subprocess.run([revisit, '13', '0', '6', '--morton-entropy'],
                           input=b'', capture_output=True).returncode
 
+def check_large_morton_order():
+    # The wide case exceeds 56 key bits. Both sorting paths must order equal
+    # positions by tag, including after this large frame is replayed verbatim.
+    for far in (32, 1 << 19):
+        cells = [(x + far * (x % 2), y, z, tag) for x in range(32)
+                 for y in range(16) for z in range(10) for tag in (3, 0)]
+        def morton(p):
+            x, y, z, tag = p
+            key = sum(((v >> bit) & 1) << (3*bit + axis)
+                      for axis, v in enumerate((x,y,z)) for bit in range(21))
+            return key, tag
+        def xyz(p):
+            return (*(v * .006 for v in p[:3]), p[3])
+        records = [xyz(p) for p in reversed(cells)]
+        wire = subprocess.check_output([revisit, '13', '0', '6', '1', '--bcc-neighbors'],
+                                       input=framed([records, records]))
+        actual = subprocess.check_output([stream, 'decode', 'map'], input=wire)
+        assert actual == b''.join(point.pack(*xyz(p)) for p in sorted(cells, key=morton))
+
+check_large_morton_order()
 check_entropy()
 
 

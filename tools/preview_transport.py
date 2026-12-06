@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -21,7 +22,43 @@ from revisit_input import COUNT, capture_timing, counts_from_metadata, read_scan
 
 # kind (preview, map fragment, final map fragment), scan number, payload bytes
 HEADER = struct.Struct('<BII')
-PREVIEW, DETAIL, END_FRAME = range(3)
+PREVIEW, DETAIL, END_FRAME, PREVIEW_MM = range(4)
+XYZ_TAG = struct.Struct('<fffB')
+MM_TAG = struct.Struct('<iiiB')
+
+
+def pack_preview(raw):
+    """Use millimeter coordinates only if every float and tag round-trips exactly."""
+    if not raw:
+        return PREVIEW, raw
+    mm = bytearray(len(raw))
+    for pos, (x, y, z, tag) in enumerate(XYZ_TAG.iter_unpack(raw)):
+        xyz = (x, y, z)
+        if not all(math.isfinite(v) and abs(v) <= 268435.456 for v in xyz):
+            return PREVIEW, raw
+        a, b, c = (round(v * 1000) for v in xyz)
+        offset = pos * XYZ_TAG.size
+        if XYZ_TAG.pack(a / 1000, b / 1000, c / 1000, tag) != raw[offset:offset + XYZ_TAG.size]:
+            return PREVIEW, raw
+        MM_TAG.pack_into(mm, offset, a, b, c, tag)
+    packed = zlib.compress(b''.join(mm[col::13] for col in range(13)), 1)
+    return (PREVIEW_MM, packed) if len(packed) < len(raw) else (PREVIEW, raw)
+
+
+def unpack_preview(data, limit):
+    codec = zlib.decompressobj()
+    try:
+        lanes = codec.decompress(data, limit * 13 + 1)
+    except zlib.error as exc:
+        raise ValueError('invalid compressed preview') from exc
+    if not codec.eof or codec.unused_data or not lanes or len(lanes) > limit * 13 or len(lanes) % 13:
+        raise ValueError('invalid compressed preview dimensions')
+    n = len(lanes) // 13
+    mm = bytearray(len(lanes))
+    for col in range(13):
+        mm[col::13] = lanes[col * n:(col + 1) * n]
+    return b''.join(XYZ_TAG.pack(a / 1000, b / 1000, c / 1000, tag) for a, b, c, tag in MM_TAG.iter_unpack(mm))
+
 
 
 def samples(scan, count, stride, limit):
@@ -52,14 +89,16 @@ def receive(sock, ready, start, max_payload, args):
           (args.decoded_map.open('wb') if args.decoded_map else nullcontext()) as output):
         while header := source.read(HEADER.size):
             kind, scan, size = HEADER.unpack(header)
-            if kind > END_FRAME or not 1 <= scan <= len(ready) or size > max_payload:
+            if kind > PREVIEW_MM or not 1 <= scan <= len(ready) or size > max_payload:
                 raise ValueError('invalid multiplexed record')
             data = read_exact(source, size)
             elapsed = time.monotonic() - start
-            if kind == PREVIEW:
-                if scan != len(preview_lags) + 1 or size % 13:
+            if kind in (PREVIEW, PREVIEW_MM):
+                if kind == PREVIEW_MM:
+                    data = unpack_preview(data, args.samples)
+                if scan != len(preview_lags) + 1 or len(data) % 13 or len(data) > 13 * args.samples:
                     raise ValueError('invalid preview sequence')
-                preview_lags.append(elapsed - ready[scan - 1])
+                preview_lags.append(time.monotonic() - start - ready[scan - 1])
                 preview_hash.update(data)
             else:
                 if len(prefix) < MAP_HEADER.size:
@@ -127,20 +166,53 @@ def run(args):
                 preview = samples(scan, count, args.stride, args.samples)
                 points += len(preview) // 13
                 h.update(preview)
-                publish(previews, (i + 1, preview))
+                kind, data = pack_preview(preview) if args.compact_preview else (PREVIEW, preview)
+                publish(previews, (i + 1, kind, data))
                 codec.stdin.write(COUNT.pack(count))
                 codec.stdin.write(scan)
                 codec.stdin.flush()
         return points, h.digest()
 
     def collect(codec):
+        if not args.split_grid_points:
+            return collect_frames(codec, None)
+        with subprocess.Popen([args.decoder.resolve(), 'split', 'map', str(args.split_grid_points)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as splitter:
+            try:
+                digest = collect_frames(codec, splitter)
+                splitter.stdin.close()
+                if splitter.stdout.read(1) or splitter.wait():
+                    raise ValueError('incomplete map split')
+                return digest
+            finally:
+                if splitter.poll() is None:
+                    splitter.kill()
+
+    def collect_frames(codec, splitter):
         h = hashlib.sha256()
         last_end = last_scan = 0
         while (item := read_map_frame(codec.stdout)) is not None:
             frame, n = item
             first, last_end, last_scan = read_scan_event(codec.stderr, last_end, last_scan, ends)
-            h.update(frame)
-            publish(details, (memoryview(frame), last_scan, first_at(first), n))
+            if splitter is not None:
+                # The splitter reads a whole source frame before writing parts.
+                # Consume all of its points before writing the next source frame.
+                splitter.stdin.write(frame)
+                splitter.stdin.flush()
+                total = 0
+                while total < n:
+                    piece = read_map_frame(splitter.stdout)
+                    if piece is None:
+                        raise ValueError('missing split map update')
+                    payload, size = piece
+                    total += size
+                    h.update(payload)
+                    publish(details, (memoryview(payload), last_scan, first_at(first), size))
+                if total != n:
+                    raise ValueError('split frames changed the decoded point count')
+            else:
+                h.update(frame)
+                publish(details, (memoryview(frame), last_scan, first_at(first), n))
         diagnostic = codec.stderr.read()
         if codec.wait() or diagnostic:
             raise ValueError(f'encoder failed: {diagnostic[:256]!r}')
@@ -162,7 +234,7 @@ def run(args):
                 for job in (source, frames, rx):
                     job.add_done_callback(lambda _: wake.set())
                 pacer = TcpPacer(2_000_000, args.mss, args.packet_overhead_bytes)
-                network = map_points = 0
+                network = map_points = compressed_previews = 0
                 first_times = []
                 current = None
                 try:
@@ -172,8 +244,8 @@ def run(args):
                             if job.done():
                                 job.result()
                         try:
-                            stamp, data = previews.get_nowait()
-                            kind = PREVIEW
+                            stamp, kind, data = previews.get_nowait()
+                            compressed_previews += kind == PREVIEW_MM
                         except queue.Empty:
                             if current is None:
                                 try:
@@ -208,10 +280,34 @@ def run(args):
                     except OSError:
                         pass
     visible_lags = [lag for lag, count in zip(lags, counts) if count]
-    detail_lags = [done - first for (_, done), (_, first) in zip(times, first_times)]
+    # All parts retain the parent group's timestamp. Measure full-group
+    # latency at its last part, irrespective of how many updates it produced.
+    groups = {}
+    for (scan, done), (_, first) in zip(times, first_times, strict=True):
+        groups[scan] = done - first
+    detail_lags = list(groups.values())
+    detail_intervals = [b[1] - a[1] for a, b in zip(times, times[1:])]
+    full_seconds = int(times[-1][1])
+    per_second = [0] * full_seconds
+    for _, done in times:
+        if int(done) < full_seconds:
+            per_second[int(done)] += 1
     def p95(values):
         return 1000 * sorted(values)[math.ceil(.95 * len(values)) - 1]
-    return dict(morton_entropy=args.morton_entropy, preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
+    arrivals = [due + lag for due, lag, n in zip(ready, lags, counts, strict=True) if n]
+    intervals = [b - a for a, b in zip(arrivals, arrivals[1:])]
+    source = [due for due, n in zip(ready, counts, strict=True) if n]
+    return dict(visible_previews=len(arrivals), preview_hz=len(arrivals) / arrivals[-1],
+                preview_interval_p95_ms=p95(intervals) if intervals else None,
+                preview_max_interval_ms=1000 * max(intervals) if intervals else None,
+                source_max_interval_ms=1000 * max(b - a for a, b in zip(source, source[1:])) if intervals else None,
+                detail_updates_hz=len(times) / times[-1][1], compressed_previews=compressed_previews,
+                detail_interval_p95_ms=p95(detail_intervals) if detail_intervals else None,
+                detail_max_interval_ms=1000 * max(detail_intervals) if detail_intervals else None,
+                detail_full_seconds=full_seconds, detail_seconds_with_four=sum(n >= 4 for n in per_second),
+                detail_groups=len(groups), split_grid_points=args.split_grid_points,
+                compact_preview=args.compact_preview, morton_entropy=args.morton_entropy,
+                preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
                 decoded_map_points=decoded_points, preview_p95_ms=p95(visible_lags),
                 preview_max_ms=1000 * max(visible_lags), detail_decode_p95_ms=p95(detail_lags),
                 network_bytes=network, offered_mbps=8 * network / ready[-1] / 1e6,
@@ -224,6 +320,10 @@ if __name__ == '__main__':
         parser.add_argument(name, type=Path)
     parser.add_argument('--timestamp-field', choices=('timebase', 'log_ns'), default='timebase')
     parser.add_argument('--stride', choices=(13, 19), type=int, default=19)
+    parser.add_argument('--split-grid-points', type=int, help='split each BCC grid lane into independently decodable updates')
+    parser.add_argument('--min-detail-hz', type=float, help='minimum average decoded detailed updates per second')
+    parser.add_argument('--compact-preview', action='store_true', help='try reversible millimeter coding on preview samples')
+    parser.add_argument('--min-preview-hz', type=float, help='minimum average nonempty preview updates per second at the receiver')
     parser.add_argument('--samples', type=int, default=128)
     parser.add_argument('--chunk-segments', type=int, default=4)
     parser.add_argument('--morton-entropy', action='store_true', help='try adaptive range coding for BCC Morton gaps')
@@ -246,6 +346,12 @@ if __name__ == '__main__':
         parser.error('invalid encoder options')
     if args.site_radius_mm is not None and not 0 <= args.site_radius_mm < 2**32:
         parser.error('invalid alternate BCC site radius')
+    if args.split_grid_points is not None and not 1 <= args.split_grid_points < 2**32:
+        parser.error('split-grid-points must be a positive uint32')
+    if args.min_detail_hz is not None and not 0 < args.min_detail_hz < math.inf:
+        parser.error('expected a finite positive detail rate')
+    if args.min_preview_hz is not None and not 0 < args.min_preview_hz < math.inf:
+        parser.error('expected a finite positive preview rate')
     if args.max_preview_p95_ms is not None and not 0 < args.max_preview_p95_ms < math.inf:
         parser.error('expected a finite positive preview latency limit')
     if args.decoded_map and any(args.decoded_map.resolve() == path.resolve() or
@@ -258,3 +364,7 @@ if __name__ == '__main__':
         parser.exit(1, 'combined traffic exceeds the 2 Mbit/s channel\n')
     if args.max_preview_p95_ms is not None and report['preview_p95_ms'] > args.max_preview_p95_ms:
         parser.exit(1, 'preview latency exceeds the configured P95 limit\n')
+    if args.min_preview_hz is not None and report['preview_hz'] < args.min_preview_hz:
+        parser.exit(1, 'visible preview rate is below its configured minimum\n')
+    if args.min_detail_hz is not None and report['detail_updates_hz'] < args.min_detail_hz:
+        parser.exit(1, 'decoded detail rate is below its configured minimum\n')

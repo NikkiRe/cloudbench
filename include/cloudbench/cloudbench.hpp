@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -111,6 +112,16 @@ class MapUpdateEncoder {
         std::vector<PointId> point_ids;
         std::size_t count = 0;
     };
+    // A compact probe table avoids loading old point records on negative lookups.
+    // Zero marks an empty slot. Colliding fingerprints still compare all 13 bytes.
+    struct SeenShard {
+        std::vector<std::uint8_t> tags;
+        std::vector<PointId> ids;
+        std::size_t count = 0;
+    };
+    bool contains_seen(const Record &, std::size_t hash) const noexcept;
+    void reserve_seen(SeenShard &, std::size_t count);
+    static void insert_seen(SeenShard &, std::size_t hash, PointId) noexcept;
     struct RepresentativeShard {
         std::vector<std::uint32_t> hashes;
         std::vector<PointId> point_ids;
@@ -141,11 +152,15 @@ class MapUpdateEncoder {
     Record &recent_center(PointId id) noexcept;
     const Record &recent_center(PointId id) const noexcept;
     std::deque<StoredPoint> stored_points;
-    std::array<Shard, 1 << shard_bits> seen;
+    std::array<SeenShard, 1 << shard_bits> seen;
     // Both indexes refer to the same stable points.
     std::array<RepresentativeShard, 1 << shard_bits> representatives;
 };
 Decoded decode_map_update(View frame);
+// Divide the ordered BCC grid lane into independently decodable map updates.
+// The last update keeps the exact exception lanes. Other formats pass through.
+// The view passed to emit is valid only for the duration of the callback.
+void split_map_update(View frame, std::uint32_t grid_points, const std::function<void(View)> &emit);
 
 // Return the complete frame extent from its 24-byte prefix, for a TCP reader.
 std::size_t frame_size(View header);

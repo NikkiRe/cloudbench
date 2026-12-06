@@ -11,7 +11,7 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("cloudstream encode CODEC STRIDE [BATCH] | "
                                     "cloudstream encode map-grid|map-bcc|map-bcc-compact|map-bcc-blocks STRIDE BATCH STEP_MM | "
                                     "cloudstream encode map-bcc-neighbors STRIDE BATCH STEP_MM [--site-cache-mib=N] | "
-                                    "cloudstream decode CODEC");
+                                    "cloudstream decode CODEC | cloudstream split map GRID_POINTS");
     const auto mode_name = std::string_view(argv[2]);
     const bool bcc_compact = mode_name == "map-bcc-compact";
     const bool neighbors = mode_name == "map-bcc-neighbors";
@@ -46,8 +46,16 @@ int main(int argc, char **argv) try {
         throw std::invalid_argument("unknown codec");
     std::string mode = argv[1];
     bool encoding = mode == "encode";
+    const bool splitting = mode == "split" && mode_name == "map" && argc == 4;
+    uint32_t target = 0;
+    if (splitting) {
+        const std::string_view value(argv[3]);
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), target);
+        if (error != std::errc{} || end != value.data() + value.size() || !target)
+            throw std::invalid_argument("split requires a positive grid point target");
+    }
     if (!(encoding ? (grid ? argc == 6 : argc == 4 || argc == 5)
-                   : mode == "decode" && argc == 3 && !grid))
+                   : ((mode == "decode" && argc == 3 && !grid) || splitting)))
         throw std::invalid_argument("invalid stream arguments");
     const auto step = grid ? std::stoull(argv[5]) : 0;
     if (grid && (!step || step > std::numeric_limits<uint32_t>::max()))
@@ -91,6 +99,14 @@ int main(int argc, char **argv) try {
             if (tail &&
                 !std::cin.read(reinterpret_cast<char *>(buf.data() + 24), tail))
                 throw std::runtime_error("short frame payload");
+            if (splitting) {
+                split_map_update(buf, target, [](View part) {
+                    std::cout.write(reinterpret_cast<const char *>(part.data()), part.size()).flush();
+                    if (!std::cout) throw std::runtime_error("map split output error");
+                });
+                buf.resize(read_size);
+                continue;
+            }
             result = (map ? decode_map_update(buf) : codec->decode(buf)).records;
         }
         if (map && result.empty())

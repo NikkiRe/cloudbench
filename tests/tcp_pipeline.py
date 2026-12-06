@@ -32,6 +32,23 @@ def send_over_tcp(wire, decoder):
 
 
 def run(converter, paced_replay, encoder, decoder, scorer):
+    sys.path.insert(0, str(Path(converter).resolve().parent))
+    from preview_transport import PREVIEW, PREVIEW_MM, pack_preview, unpack_preview
+
+    regular = b''.join(XYZ_TAG.pack(i/1000, -i/1000, 0.125, i % 4) for i in range(256))
+    kind, packed = pack_preview(regular)
+    assert kind == PREVIEW_MM and len(packed) < len(regular)
+    assert unpack_preview(packed, 256) == regular
+    for raw in (b'', XYZ_TAG.pack(-0., 0., 0., 1), XYZ_TAG.pack(.0004, 0., 0., 2),
+                XYZ_TAG.pack(1e20, 0., 0., 4)):
+        assert pack_preview(raw) == (PREVIEW, raw)
+    for invalid, limit in ((packed, 255), (packed[:-1], 256), (packed + b'!', 256)):
+        try:
+            unpack_preview(invalid, limit)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('invalid preview was accepted')
     anchors = [((i % 8) * 0.04 + 0.001, (i // 8) * 0.05, 0.0, i % 2)
                for i in range(64)]
     new = [(1.0, 0.0, 0.0, 1), (*anchors[0][:3], 2)]
@@ -65,6 +82,22 @@ def run(converter, paced_replay, encoder, decoder, scorer):
              '--timestamp-field', 'log_ns', '--site-radius-mm', '8', '--morton-entropy'], timeout=5))
         assert preview['morton_entropy'] and preview['preview_scans'] == len(scans) and preview['preview_points'] == 6
         assert preview['received_map_sha256'] == hashlib.sha256(trace.stdout).hexdigest()
+        fast_preview = json.loads(subprocess.check_output(
+            [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
+             capture, metadata, '--samples', '48', '--scans-per-frame', '2', '--pipeline',
+             '--timestamp-field', 'log_ns', '--compact-preview', '--min-preview-hz', '4'], timeout=5))
+        assert fast_preview['compressed_previews'] > 0 and fast_preview['visible_previews'] == 3
+        assert fast_preview['preview_hz'] >= 4 and fast_preview['preview_interval_p95_ms'] > 0
+        assert fast_preview['received_map_sha256'] == preview['received_map_sha256']
+        split_file = work / 'split.xyz13'
+        progressive = json.loads(subprocess.check_output(
+            [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
+             capture, metadata, '--samples', '48', '--scans-per-frame', '2', '--pipeline',
+             '--timestamp-field', 'log_ns', '--split-grid-points', '5', '--compact-preview',
+             '--min-detail-hz', '4', '--decoded-map', split_file], timeout=5))
+        assert progressive['detail_frames'] > progressive['detail_groups'] == preview['detail_frames']
+        assert progressive['detail_updates_hz'] >= 4
+        assert split_file.read_bytes() == subprocess.check_output([decoder, 'decode', 'map'], input=trace.stdout)
         received.write_bytes(send_over_tcp(wire, decoder))
         output = subprocess.check_output(
             [scorer, 'tagged', reference, received, '0.00434'], timeout=5, text=True)

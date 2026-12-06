@@ -440,9 +440,38 @@ Bytes morton_data(View records, int32_t step, bool bcc = false, bool blocks = fa
             return {};
         entry.key = bcc ? 2 * key + entry.shifted : key;
     }
-    std::ranges::sort(entries, {}, [](const Entry &entry) {
-        return std::pair(entry.key, entry.tag);
-    });
+    // Most frames cover less than 56 Morton bits. When key and tag fit in
+    // one word, sort the packed order directly. Wider frames retain all bits.
+    if (count >= 4096 && std::ranges::all_of(entries, [](const Entry &e) {
+            return e.key <= (UINT64_MAX >> 8);
+        })) {
+        std::vector<uint64_t> order;
+        order.reserve(count);
+        for (const auto &e : entries) order.push_back((e.key << 8) | e.tag);
+        constexpr unsigned width = 8, buckets = 1u << width;
+        uint64_t varying = 0;
+        for (auto k : order) varying |= k ^ order.front();
+        std::vector<uint64_t> scratch(count);
+        for (unsigned shift = 0; varying; varying >>= width, shift += width) {
+            if (!(varying & (buckets - 1))) continue;
+            std::array<size_t, buckets> offsets{};
+            for (auto k : order) ++offsets[(k >> shift) & (buckets - 1)];
+            size_t end = 0;
+            for (auto &offset : offsets) {
+                const auto n = offset;
+                offset = end;
+                end += n;
+            }
+            for (auto k : order) scratch[offsets[(k >> shift) & (buckets - 1)]++] = k;
+            order.swap(scratch);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            entries[i].key = order[i] >> 8;
+            entries[i].tag = static_cast<uint8_t>(order[i]);
+        }
+    } else {
+        std::ranges::sort(entries, {}, [](const Entry &e) { return std::pair(e.key, e.tag); });
+    }
     Bytes data;
     data.reserve(morton_origin_bytes + 4 * count);
     for (size_t axis = 0; axis < 3; ++axis)
@@ -636,6 +665,10 @@ bool grid_coordinate_bits(double millimeters, uint32_t &bits) {
     if (std::abs(millimeters) > grid_limit)
         return false;
     bits = std::bit_cast<uint32_t>(from_mm(int32_t(millimeters)));
+    // Below 8192 m binary32 rounding is strictly below half a millimeter.
+    // The integer coordinate therefore survives the decoder conversion.
+    if (std::abs(millimeters) <= 8'192'000 && millimeters == int32_t(millimeters))
+        return true;
     int32_t restored;
     return exact_mm(bits, restored) && restored == millimeters;
 }
@@ -1191,6 +1224,46 @@ void MapUpdateEncoder::reserve_points(Shard &shard, const Pool &pool, size_t cou
     points.swap(grown);
 }
 
+namespace {
+uint8_t seen_tag(size_t hash) noexcept {
+    const auto tag = uint8_t(hash >> 19);
+    return tag ? tag : 1;
+}
+}
+bool MapUpdateEncoder::contains_seen(const Record &key, size_t hash) const noexcept {
+    const auto &shard = seen[shard_index(hash)];
+    if (shard.tags.empty()) return false;
+    const auto tag = seen_tag(hash);
+    const auto mask = shard.tags.size() - 1;
+    auto i = hash & mask;
+    while (shard.tags[i]) {
+        if (shard.tags[i] == tag && stored_points[shard.ids[i]].key == key) return true;
+        i = (i + 1) & mask;
+    }
+    return false;
+}
+
+void MapUpdateEncoder::insert_seen(SeenShard &shard, size_t hash, PointId id) noexcept {
+    const auto mask = shard.tags.size() - 1;
+    auto i = hash & mask;
+    while (shard.tags[i]) i = (i + 1) & mask;
+    shard.tags[i] = seen_tag(hash);
+    shard.ids[i] = id;
+    ++shard.count;
+}
+
+void MapUpdateEncoder::reserve_seen(SeenShard &shard, size_t count) {
+    const auto cap = table_capacity(shard.ids.size(), shard.ids.max_size(), count);
+    if (cap == shard.ids.size()) return;
+    SeenShard next{std::vector<uint8_t>(cap), std::vector<PointId>(cap), 0};
+    for (size_t i = 0; i < shard.ids.size(); ++i)
+        if (shard.tags[i]) {
+            const auto id = shard.ids[i];
+            insert_seen(next, Hash{}(stored_points[id].key), id);
+        }
+    shard = std::move(next);
+}
+
 uint32_t MapUpdateEncoder::representative_hash(size_t hash) noexcept {
     const auto fingerprint = uint32_t(hash);
     return fingerprint ? fingerprint : 1;
@@ -1312,6 +1385,21 @@ Bytes MapUpdateEncoder::encode(Block block) {
         return !table.empty() && table[slot(pool, table, point, hash)] != no_point;
     };
     for (size_t pos = 0; pos < block.records.size(); pos += block.stride) {
+        // Size temporary indexes from an observed prefix. A repetitive frame
+        // does not allocate a point table for every observation.
+        constexpr size_t sample = 1024;
+        if (pos == sample * block.stride && block.records.size() / block.stride >= 8 * sample) {
+            const size_t count = block.records.size() / block.stride;
+            const auto forecast = [count](size_t seen) {
+                return std::min({count, size_t(512 * 1024), size_t(uint64_t(seen) * count / sample)});
+            };
+            const auto points = forecast(pending_points.size());
+            reserve_points(pending, pending_points, points);
+            pending_points.reserve(points);
+            const auto centers = forecast(new_representatives.size());
+            reserve_points(pending_centers, new_representatives, centers);
+            new_representatives.reserve(centers);
+        }
         auto row = block.records.subspan(pos, block.stride);
         Record original;
         std::copy_n(row.begin(), 12, original.begin());
@@ -1330,7 +1418,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
         }
         const auto hash = Hash{}(key);
         const auto index = shard_index(hash);
-        if (contains(stored_points, seen[index], key, hash))
+        if (contains_seen(key, hash))
             continue;
         const auto capacity = pending.point_ids.size();
         auto entry = capacity ? slot(pending_points, pending.point_ids, key, hash) : 0;
@@ -1378,7 +1466,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
         const auto occupied = [&](const Record &site, const Site &found) {
             return found.current != no_point || found.previous != no_point ||
                    (probe_originals && (contains(pending_points, pending, site, found.hash) ||
-                    contains(stored_points, seen[shard_index(found.hash)], site, found.hash)));
+                    contains_seen(site, found.hash)));
         };
         auto found = locate(center);
         if (key == center) {
@@ -1451,7 +1539,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
     // Independent shards avoid temporarily doubling the whole table on growth.
     for (size_t index = 0; index < seen.size(); ++index) {
         auto &shard = seen[index];
-        reserve_points(shard, stored_points, shard.count + additional[index]);
+        reserve_seen(shard, shard.count + additional[index]);
     }
     if (!new_representatives.empty()) {
         for (size_t i = 0; i < center_counts.size(); ++i) {
@@ -1470,8 +1558,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
         const auto hash = Hash{}(point.key);
         auto &shard = seen[shard_index(hash)];
         stored_points[id] = point;
-        shard.point_ids[free_slot(shard.point_ids, hash, no_point)] = id;
-        ++shard.count;
+        insert_seen(shard, hash, id);
     }
     for (const auto &representative : new_representatives) {
         const auto pending_id = representative.original;
@@ -1490,6 +1577,64 @@ Bytes MapUpdateEncoder::encode(Block block) {
     for (const auto &center : resolved)
         erase_representative(center);
     return frame;
+}
+
+void split_map_update(View frame, uint32_t target, const std::function<void(View)> &emit) {
+    check(target && frame_size(frame) == frame.size() && read32(frame, 8) == map_stride,
+          "invalid map split request");
+    const auto count = read32(frame, 12);
+    const auto method = Method(frame[4]);
+    if (count <= target || (method != bcc_map && !has_exact_morton(method))) {
+        emit(frame);
+        return;
+    }
+    const auto maximum = compact_rounded_maximum(count, method);
+    const auto payload = frame.subspan(header_size);
+    const auto data = frame[5] == 2 ? expand_entropy(payload, count, maximum) :
+                      expand(payload, compact_rounded_prefix_size, maximum);
+    const auto step = read32(data, 0), n = read32(data, 4), size = read32(data, 8);
+    check(step && step <= grid_limit && !(step % 2) && n <= count &&
+              size <= data.size() - compact_rounded_prefix_size, "invalid split grid");
+    if (n <= target) { emit(frame); return; }
+    check(size >= morton_origin_bytes + 2 * size_t(n) &&
+              size <= morton_origin_bytes + morton_max_point_bytes * size_t(n), "invalid split grid lanes");
+    const auto grid = View(data).subspan(compact_rounded_prefix_size, size);
+    const auto origin = grid.first(morton_origin_bytes);
+    const auto keys = grid.subspan(morton_origin_bytes, size - morton_origin_bytes - n);
+    const auto tags = grid.last(n);
+    const auto exact = View(data).subspan(compact_rounded_prefix_size + size);
+    size_t pos = 0;
+    uint64_t key = 0;
+    for (uint32_t begin = 0; begin < n;) {
+        const auto take = std::min(target, n - begin);
+        const auto last = take == n - begin;
+        uint64_t first_key = 0;
+        size_t rest = 0;
+        for (uint32_t i = 0; i < take; ++i) {
+            const auto delta = read_key_delta(keys, pos);
+            check(delta < morton_key_limit - key && ((!begin && !i) || delta ||
+                      tags[begin + i - 1] < tags[begin + i]), "invalid split key order");
+            key += delta;
+            if (!i) { first_key = key; rest = pos; }
+        }
+        Bytes part;
+        append32(part, step);
+        append32(part, take);
+        append32(part, 0);
+        part.insert(part.end(), origin.begin(), origin.end());
+        append_key_delta(part, first_key);
+        part.insert(part.end(), keys.begin() + rest, keys.begin() + pos);
+        part.insert(part.end(), tags.begin() + begin, tags.begin() + begin + take);
+        put32(part, 8, part.size() - compact_rounded_prefix_size);
+        if (last) part.insert(part.end(), exact.begin(), exact.end());
+        const auto records = take + (last ? count - n : 0);
+        auto piece = make_frame(compress(part, 1), last ? method : bcc_map, false,
+                                map_stride, records, records);
+        if (frame[5] == 2) piece = try_entropy_frame(std::move(piece));
+        emit(piece);
+        begin += take;
+    }
+    check(pos == keys.size(), "extra split Morton keys");
 }
 
 Decoded decode_map_update(View frame) {
