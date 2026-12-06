@@ -22,6 +22,9 @@ class RevisitEncoder {
     // Optionally fit a small rotation around Z after testing a translation.
     RevisitEncoder(std::uint32_t radius_mm, std::uint32_t grid_mm, bool align_scans,
                    std::uint32_t alignment_range_mm, MapPacking packing, bool align_yaw);
+    RevisitEncoder(std::uint32_t radius_mm, std::uint32_t grid_mm, bool align_scans,
+                   std::uint32_t alignment_range_mm, MapPacking packing, bool align_yaw,
+                   std::uint32_t site_cache_mib);
     // One call per registered scan. A failed call leaves prior scans queued.
     void queue_scan(Block scan);
     // Emit one update for all queued scans. Call on the latency deadline even

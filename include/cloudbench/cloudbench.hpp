@@ -82,8 +82,10 @@ enum class MapPacking { millimeter, morton, morton_bcc, morton_bcc_compact, mort
 class MapUpdateEncoder {
   public:
     static constexpr std::uint32_t record_size = 13;
+    static constexpr std::uint32_t default_site_cache_mib = 128;
     explicit MapUpdateEncoder(MapPacking packing = MapPacking::millimeter,
                               std::uint32_t grid_mm = 0);
+    MapUpdateEncoder(MapPacking packing, std::uint32_t grid_mm, std::uint32_t site_cache_mib);
     Bytes encode(Block);
 
   private:
@@ -105,6 +107,7 @@ class MapUpdateEncoder {
     };
     struct RepresentativeShard {
         std::vector<std::uint32_t> hashes;
+        std::vector<Record> centers;
         std::vector<PointId> point_ids;
         std::size_t count = 0;
     };
@@ -117,12 +120,14 @@ class MapUpdateEncoder {
     static void reserve_points(Shard &, const Pool &, std::size_t count);
     static std::uint32_t representative_hash(std::size_t hash) noexcept;
     static std::size_t representative_shard(std::uint32_t hash) noexcept;
+    bool stored_center(PointId id, Record &center) const noexcept;
     std::size_t representative_slot(const RepresentativeShard &, const Record &,
                                     std::uint32_t hash) const noexcept;
-    static void reserve_representatives(RepresentativeShard &, std::size_t count);
+    void reserve_representatives(RepresentativeShard &, std::size_t count);
     void erase_representative(const Record &) noexcept;
     MapPacking packing;
     std::uint32_t grid_mm;
+    std::size_t cached_slots_per_shard;
     std::deque<StoredPoint> stored_points;
     std::array<Shard, 1 << shard_bits> seen;
     // Both indexes refer to the same stable points.

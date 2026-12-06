@@ -62,7 +62,13 @@ RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_
 
 RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
                                uint32_t alignment_range_mm, MapPacking packing, bool align_yaw)
-    : encoder(packing, grid_mm), radius(radius_mm / 1000.0),
+    : RevisitEncoder(radius_mm, grid_mm, align_scans, alignment_range_mm, packing, align_yaw,
+                     MapUpdateEncoder::default_site_cache_mib) {}
+
+RevisitEncoder::RevisitEncoder(uint32_t radius_mm, uint32_t grid_mm, bool align_scans,
+                               uint32_t alignment_range_mm, MapPacking packing, bool align_yaw,
+                               uint32_t site_cache_mib)
+    : encoder(packing, grid_mm, site_cache_mib), radius(radius_mm / 1000.0),
       alignment_range(alignment_range_mm ? alignment_range_mm / 1000.0 : radius),
       cell_width(2 * alignment_range), align_scans(align_scans), align_yaw(align_yaw) {
     if (align_scans && !radius)

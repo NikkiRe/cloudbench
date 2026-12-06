@@ -79,6 +79,8 @@ def replay(args, counts, timing, restored, frame_counts=None):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
         encode.append(f'--align-range-mm={args.align_range_mm}')
+    if args.site_cache_mib is not None:
+        encode.append(f'--site-cache-mib={args.site_cache_mib}')
     if args.bcc_neighbors:
         encode.append('--bcc-neighbors')
     elif args.bcc_blocks:
@@ -147,7 +149,7 @@ def replay(args, counts, timing, restored, frame_counts=None):
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
         'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
-        'bcc_neighbors': args.bcc_neighbors,
+        'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
@@ -238,6 +240,8 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--site-cache-mib', type=int,
+                        help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
     parser.add_argument('--bcc-neighbors', action='store_true',
                         help='try adjacent free BCC sites up to one grid edge from the observation')
     parser.add_argument('--bcc-blocks', action='store_true',
@@ -268,6 +272,9 @@ def main():
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
+    if args.site_cache_mib is not None and (not 0 <= args.site_cache_mib < 2**32 or
+                                            not args.bcc_neighbors):
+        parser.error('--site-cache-mib needs BCC neighbors and an unsigned 32-bit MiB value')
     args.bcc_blocks = args.bcc_blocks or args.bcc_neighbors
     args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact

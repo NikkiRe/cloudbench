@@ -87,9 +87,10 @@ def run(converter, paced_replay, encoder, decoder, scorer):
             [*paced, '--grid-mm', '14', '--bcc-blocks', '--tolerance-m', '0.008'], timeout=5))
         assert blocks['bcc_blocks'] and blocks['quality']['matched'] == len(expected)
         ordered = [*paced, '--grid-mm', '8', '--bcc-neighbors', '--tolerance-m', '0.008',
-                   '--scans-per-frame', '1', '--ordered-reference']
+                   '--scans-per-frame', '1', '--ordered-reference', '--site-cache-mib', '1']
         neighbors = json.loads(subprocess.check_output(ordered, timeout=5))
         assert neighbors['bcc_neighbors'] and neighbors['quality']['matched'] == len(expected)
+        assert neighbors['site_cache_mib'] == 1
         assert neighbors['quality']['matching'] == 'ordered_frames'
         reverse = work / 'reverse.xyz13'
         reverse.write_bytes(b''.join(XYZ_TAG.pack(*point) for point in reversed(expected)))

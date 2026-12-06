@@ -311,6 +311,9 @@ with tempfile.TemporaryDirectory() as work:
     converter = Path(replay).with_name('revisit_input.py')
     frame_command = [sys.executable, converter, directory / 'capture', metadata, '--stride', '13']
     assert subprocess.check_output(frame_command) == framed([points(0.0), [], points(0.002, 1.0)])
+    assert subprocess.check_output([*frame_command, '--retag-scans', '5']) == framed(
+        [points(0.0), [], points(0.002, 1.0), points(0.0, tag=2), []])
+    assert subprocess.run([*frame_command, '--retag-scans', '769'], capture_output=True).returncode
     metadata.write_text('[2]')
     assert subprocess.run(command, capture_output=True).returncode
     invalid = subprocess.run(frame_command, capture_output=True)

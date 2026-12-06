@@ -1,4 +1,5 @@
 #include "cloudbench/cloudbench.hpp"
+#include <charconv>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -8,11 +9,23 @@ using namespace cloudbench;
 int main(int argc, char **argv) try {
     if (argc < 3)
         throw std::invalid_argument("cloudstream encode CODEC STRIDE [BATCH] | "
-                                    "cloudstream encode map-grid|map-bcc|map-bcc-compact|map-bcc-blocks|map-bcc-neighbors STRIDE BATCH STEP_MM | "
+                                    "cloudstream encode map-grid|map-bcc|map-bcc-compact|map-bcc-blocks STRIDE BATCH STEP_MM | "
+                                    "cloudstream encode map-bcc-neighbors STRIDE BATCH STEP_MM [--site-cache-mib=N] | "
                                     "cloudstream decode CODEC");
     const auto mode_name = std::string_view(argv[2]);
     const bool bcc_compact = mode_name == "map-bcc-compact";
     const bool neighbors = mode_name == "map-bcc-neighbors";
+    uint32_t cache_mib = MapUpdateEncoder::default_site_cache_mib;
+    constexpr std::string_view cache_option = "--site-cache-mib=";
+    const auto last = std::string_view(argv[argc - 1]);
+    if (last.starts_with(cache_option)) {
+        const auto value = last.substr(cache_option.size());
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), cache_mib);
+        if (!neighbors || std::string_view(argv[1]) != "encode" || error != std::errc{} ||
+            end != value.data() + value.size())
+            throw std::invalid_argument("site cache needs map-bcc-neighbors and an unsigned MiB value");
+        --argc;
+    }
     const bool bcc_blocks = neighbors || mode_name == "map-bcc-blocks";
     const bool bcc = mode_name == "map-bcc" || bcc_compact || bcc_blocks;
     const bool grid = mode_name == "map-grid" || bcc;
@@ -44,7 +57,7 @@ int main(int argc, char **argv) try {
                          bcc_compact ? MapPacking::morton_bcc_compact :
                          bcc ? MapPacking::morton_bcc :
                          morton ? MapPacking::morton : MapPacking::millimeter;
-    MapUpdateEncoder map_encoder(packing, uint32_t(step));
+    MapUpdateEncoder map_encoder(packing, uint32_t(step), cache_mib);
     unsigned stride = 12;
     size_t read_size = 24;
     if (encoding) {

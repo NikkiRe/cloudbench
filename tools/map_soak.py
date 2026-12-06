@@ -112,7 +112,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
            cycle_seconds=15, peak_seconds=2, bcc=False, bcc_compact=False, bcc_blocks=False, bcc_neighbors=False,
            mss=TCP_MSS,
            packet_overhead=PACKET_OVERHEAD,
-           summary_only=False):
+           summary_only=False, site_cache_mib=None):
     bcc_neighbors = bcc_neighbors or mode == 'map-bcc-neighbors'
     bcc_blocks = bcc_neighbors or bcc_blocks or mode == 'map-bcc-blocks'
     bcc_compact = bcc_compact or bcc_blocks or mode == 'map-bcc-compact'
@@ -321,6 +321,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                     encode.append('--bcc-blocks')
                 elif bcc:
                     encode.append('--bcc-compact' if bcc_compact else '--bcc')
+            if site_cache_mib is not None:
+                encode.append(f'--site-cache-mib={site_cache_mib}')
             with incoming, subprocess.Popen(encode, stdin=subprocess.PIPE,
                                              stdout=subprocess.PIPE) as encoder, subprocess.Popen(
                          [stream, 'decode', 'map'], stdin=incoming,
@@ -373,7 +375,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                       'cycle_seconds': None if fixed_rate else cycle_seconds,
                       'peak_seconds': None if fixed_rate else peak_seconds,
                       'grid_mm': grid_mm, 'bcc': bcc, 'bcc_compact': bcc_compact, 'bcc_blocks': bcc_blocks,
-                      'bcc_neighbors': bcc_neighbors,
+                      'bcc_neighbors': bcc_neighbors, 'site_cache_mib': site_cache_mib,
                       'radius_mm': radius_mm, 'scans_per_frame': group,
                       'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
                       'shift_mm': shift_mm if revisit else None,
@@ -394,6 +396,8 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid in revisit mode')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane in revisit mode')
+    parser.add_argument('--site-cache-mib', type=int,
+                        help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
     parser.add_argument('--bcc-neighbors', action='store_true',
                         help='try adjacent free BCC sites up to one grid edge from the observation')
     parser.add_argument('--bcc-blocks', action='store_true',
@@ -423,6 +427,9 @@ def main():
     parser.add_argument('--summary-only', action='store_true', help='emit only the final JSON report')
     add_network_options(parser)
     args = parser.parse_args()
+    if args.site_cache_mib is not None and (not 0 <= args.site_cache_mib < 2**32 or
+                                            not (args.bcc_neighbors or args.mode == 'map-bcc-neighbors')):
+        parser.error('--site-cache-mib needs BCC neighbors and an unsigned 32-bit MiB value')
     args.bcc = args.bcc or args.bcc_compact or args.bcc_blocks or args.bcc_neighbors
     validate_network_options(parser, args)
     if not math.isfinite(args.seconds) or args.seconds <= 0:
@@ -474,7 +481,8 @@ def main():
            shift_mm=1 if args.shift_mm is None else args.shift_mm, peak_novel=args.peak_new_points,
            cycle_seconds=args.cycle_seconds, peak_seconds=args.peak_seconds, bcc=args.bcc,
            bcc_compact=args.bcc_compact, bcc_blocks=args.bcc_blocks, bcc_neighbors=args.bcc_neighbors,
-           mss=args.mss, packet_overhead=args.packet_overhead_bytes, summary_only=args.summary_only)
+           mss=args.mss, packet_overhead=args.packet_overhead_bytes, summary_only=args.summary_only,
+           site_cache_mib=args.site_cache_mib)
 
 
 if __name__ == '__main__':

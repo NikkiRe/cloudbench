@@ -311,6 +311,21 @@ def check_bcc_neighbors():
         quality = score(tagged(dense), output, '--tolerance-m', '0.008')
         assert quality['missing'] == quality['extra'] == '0'
 
+    # More than 1 MiB of center keys makes rehashes move entries across the
+    # cache boundary. Later exact hits must still restore their original owners.
+    centers = [(x * .008, y * .008, 0.0, 7) for x in range(-130, 130) for y in range(260)]
+    owners = [(x + .001, y, z, tag) for x, y, z, tag in centers]
+    data = tagged(owners + centers + owners)
+    command = [*encode, '4096', '8']
+    expected = subprocess.check_output([*command, '--site-cache-mib=0'], input=data)
+    restored = list(XYZ_TAG.iter_unpack(subprocess.check_output(decode, input=expected)))
+    assert len(restored) == len(centers) * 2
+    assert set(restored) == set(XYZ_TAG.iter_unpack(tagged(owners + centers)))
+    for budget in (1, 128):
+        assert subprocess.check_output([*command, f'--site-cache-mib={budget}'], input=data) == expected
+    for bad in ('-1', '4294967296', '3MB'):
+        assert subprocess.run([*command, f'--site-cache-mib={bad}'], input=b'', capture_output=True).returncode
+
 
 def check_bcc_compact_exceptions():
     rng = random.Random(7405)

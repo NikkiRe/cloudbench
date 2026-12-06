@@ -82,21 +82,30 @@ def frame_scan_times(ends, ready, first, scan):
         previous = ends[index]
 
 
-def write_scans(capture, counts, stride, output):
+def write_scans(capture, counts, stride, output, retag_scans=None):
+    total = len(counts) if retag_scans is None else retag_scans
+    if not 1 <= total <= 256 * len(counts):
+        raise ValueError('retag scan count must fit within 256 passes')
+    tag_offset = 17 if stride == 19 else 12
+    chunk = max(1, 1024**2 // stride) * stride
     with capture.open('rb') as source:
         validate_capture_size(source.seek(0, 2), counts, stride)
-        source.seek(0)
-        for count in counts:
-            output.write(COUNT.pack(count))
-            remaining = count * stride
-            while remaining:
-                data = source.read(min(remaining, 1024**2))
-                if not data:
-                    raise ValueError('capture ended inside a scan')
-                output.write(data)
-                remaining -= len(data)
-        if source.read(1):
-            raise ValueError('extra records after the last scan')
+        for copy in range((total + len(counts) - 1) // len(counts)):
+            source.seek(0)
+            table = bytes((tag + copy) % 256 for tag in range(256)) if copy else None
+            for count in counts[:total - copy * len(counts)]:
+                output.write(COUNT.pack(count))
+                remaining = count * stride
+                while remaining:
+                    size = min(remaining, chunk)
+                    data = source.read(size)
+                    if len(data) != size:
+                        raise ValueError('capture ended inside a scan')
+                    if table is not None:
+                        data = bytearray(data)
+                        data[tag_offset::stride] = data[tag_offset::stride].translate(table)
+                    output.write(data)
+                    remaining -= size
 
 
 def main():
@@ -104,9 +113,11 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('scan_metadata', type=Path, help='JSON counts or frames with count fields')
     parser.add_argument('--stride', type=int, choices=(13, 19), default=19)
+    parser.add_argument('--retag-scans', type=int, help='synthetic stress input: emit this many scans '
+                        'by replaying the capture and incrementing each tag modulo 256 per pass')
     args = parser.parse_args()
     try:
-        write_scans(args.capture, scan_counts(args.scan_metadata), args.stride, sys.stdout.buffer)
+        write_scans(args.capture, scan_counts(args.scan_metadata), args.stride, sys.stdout.buffer, args.retag_scans)
     except (OSError, ValueError) as error:
         parser.exit(1, f'{error}\n')
 
