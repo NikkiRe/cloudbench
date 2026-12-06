@@ -162,7 +162,7 @@ def run(args):
     metadata = json.loads(args.metadata.read_text())
     counts = counts_from_metadata(metadata, args.metadata)
     validate_capture_size(args.capture.stat().st_size, counts, args.stride)
-    ends, ready, first_at = capture_timing(counts, None, args.timestamp_field, metadata)
+    ends, ready, first_at = capture_timing(counts, args.input_rate, args.timestamp_field, metadata)
     chunk = args.chunk_segments * args.mss - HEADER.size
     encode = [args.encoder.resolve(), str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), '--frame-events=scan', '--bcc-neighbors',
@@ -386,6 +386,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('encoder', 'decoder', 'capture', 'metadata'):
         parser.add_argument(name, type=Path)
+    parser.add_argument('--input-rate', type=int, help='simulate this many observations/s instead of using recorded timing')
     parser.add_argument('--timestamp-field', choices=('timebase', 'log_ns'), default='timebase')
     parser.add_argument('--stride', choices=(13, 19), type=int, default=19)
     parser.add_argument('--split-grid-points', type=int, help='split each BCC grid lane into independently decodable updates')
@@ -412,6 +413,8 @@ if __name__ == '__main__':
     parser.add_argument('--max-preview-p95-ms', type=float)
     add_network_options(parser)
     args = parser.parse_args()
+    if args.input_rate is not None and args.input_rate <= 0:
+        parser.error('input-rate must be positive')
     validate_network_options(parser, args)
     if not 1 <= args.samples <= 4096 or not 1 <= args.chunk_segments <= 64 or args.mss <= HEADER.size:
         parser.error('invalid sample count, MSS or fragment size')

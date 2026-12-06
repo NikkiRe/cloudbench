@@ -45,6 +45,10 @@ if(BUILD_TESTING)
           ${CMAKE_CURRENT_SOURCE_DIR}/tools/revisit_tcp.py
           $<TARGET_FILE:cloudrevisit> $<TARGET_FILE:cloudstream> $<TARGET_FILE:cloudquality>)
       set_tests_properties(tcp_pipeline PROPERTIES TIMEOUT 30)
+      add_test(NAME new_cloud_input
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cloud.py
+          ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_cloud.py $<TARGET_FILE_DIR:cloudrevisit>)
+      set_tests_properties(new_cloud_input PROPERTIES TIMEOUT 90)
     endif()
   endif()
 endif()
