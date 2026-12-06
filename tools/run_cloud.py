@@ -146,6 +146,7 @@ def run(a):
     print(f'Output: {out}', file=sys.stderr, flush=True)
     binary, metadata, stride = src, None, None
     if suffix in ('.zip', '.mcap'):
+        print('Extracting Livox scans…', file=sys.stderr, flush=True)
         binary = out / 'capture.bin'
         subprocess.run([sys.executable, HERE / 'livox.py', src, binary], check=True)
         metadata, stride = Path(str(binary) + '.json'), 19
@@ -192,7 +193,9 @@ def run(a):
     grid, group, parts, samples, chunks = PROFILES[a.profile]
     restored = out / 'restored.xyz13'
     report = dict(source=src.name, observations=n, profile=a.profile,
-                  geometry_reference='not supplied', channel_fit=None)
+                  geometry_reference=('unique input XYZ+tag' if a.check_input else
+                                      str(a.reference_map) if a.reference_map else 'not supplied'),
+                  channel_fit=None)
     if a.rate or recorded:
         capture_timing(counts, a.rate, stamp, info)
         cmd = [sys.executable, HERE / 'preview_transport.py', encoder, decoder, binary, metadata,
@@ -202,7 +205,10 @@ def run(a):
                '--idle-flush-ms', '250', '--flush-on-idle-link-ms', '350', '--detail-buffer-mib', '8',
                '--compact-preview', '--mss', '1448', '--packet-overhead-bytes', '64', '--decoded-map', restored]
         cmd += ['--input-rate', str(a.rate)] if a.rate else ['--timestamp-field', stamp]
+        print(f'Replaying {n:,} observations over loopback TCP…', file=sys.stderr, flush=True)
         timed = json.loads(subprocess.check_output(cmd))
+        print(f"TCP {timed['offered_mbps']:.3f} Mbit/s, {timed['decoded_map_points']:,} map points.",
+              file=sys.stderr, flush=True)
         report.update(mode='simulated_tcp' if a.rate else 'recorded_tcp', input_rate=a.rate, timestamp_field=None if a.rate else stamp,
                       channel_fit=timed['offered_mbps'] <= 2, **timed)
         report['input_map_bytes_per_network_byte'] = n * 13 / timed['network_bytes']
@@ -225,6 +231,11 @@ def run(a):
     if a.export_ply:
         export_ply(restored, out / 'restored.ply')
     if a.reference_map or a.check_input:
+        # Keep the timing available while the optional large-map comparison runs.
+        (out / 'report.json').write_text(json.dumps(report | {'verification_status': 'pending'},
+                                                    indent=2, ensure_ascii=False) + '\n')
+        print('Checking geometry after replay (large maps can take several minutes)…',
+              file=sys.stderr, flush=True)
         if a.check_input:
             with tempfile.TemporaryDirectory(dir=out) as tmp:
                 ref = Path(tmp) / 'reference.xyz13'
@@ -232,7 +243,7 @@ def run(a):
                 q = score_pair(scorer, ref, restored, 0.008, 13)
         else:
             q = score_pair(scorer, a.reference_map, restored, 0.008, 13)
-        report.update(geometry_reference='unique input XYZ+tag' if a.check_input else str(a.reference_map), geometry=q,
+        report.update(verification_status='completed', geometry=q,
                       geometry_fit=(q['missing'] == q['extra'] == q['reference_duplicates'] ==
                                     q['received_duplicates'] == 0))
     data = json.dumps(report, indent=2, ensure_ascii=False)
