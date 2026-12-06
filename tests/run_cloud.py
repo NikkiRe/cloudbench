@@ -72,13 +72,25 @@ with tempfile.TemporaryDirectory() as work:
             {'timebase': 1000000000 + i * 50000000, 'count': 1200} for i in range(count)]}))
     manifest(8)
     t = run(raw, 'short', '--check-input')
-    assert t['profile'] == 'compact-start' and t['startup_group_scans'] == 8
+    assert t['profile'] == 'spatial-start' and t['spatial_start']
+    assert 0 < t['first_detail_points'] <= 3 and 0 <= t['detail_points_at_source_end'] <= 3
     assert t['geometry_fit'] and t['geometry']['matched'] == 3 and t['preview_scans'] == 8
     assert t['byte_budget'] == 87500 and t['network_bytes'] <= t['byte_budget']
     assert t['network_bytes'] == sum(t[k] for k in (
         'detail_payload_bytes', 'preview_payload_bytes', 'mux_header_bytes', 'modeled_transport_bytes'))
     assert t['detail_drain_ms'] >= 0
     assert run(raw, 'explicit', '--profile', 'balanced')['ramp_scans']
+    assert run(raw, 'compact', '--profile', 'compact-start')['startup_group_scans'] == 8
     raw.write_bytes(scan * 9)
     manifest(9)
     assert run(raw, 'longer')['profile'] == 'balanced'
+
+    run(raw, 'too-long', '--profile', 'spatial-start', status=2)
+    # Empty scans, duplicate observations, two tags at one position, and a
+    # last scan with no data. Every buffered record still reaches the encoder.
+    sizes = [0, 3, 0, 3, 0, 3, 0, 0]
+    raw.write_bytes(ref.read_bytes()*3)
+    (root/'cloud.bin.json').write_text(json.dumps({'stride':13, 'frames':[
+        {'timebase': 1000000000 + i*50000000, 'count':n} for i,n in enumerate(sizes)]}))
+    z = run(raw, 'empty-bands', '--profile','spatial-start','--check-input')
+    assert z['geometry_fit'] and z['decoded_map_points'] == 3 and z['preview_scans'] == 8

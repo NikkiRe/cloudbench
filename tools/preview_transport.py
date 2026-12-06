@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock
 
+from spatial_start import SpatialStart, MAX_BYTES, BANDS
 from map_replay import HEADER as MAP_HEADER
 from map_replay import add_network_options, validate_network_options
 from map_soak import TcpPacer, read_map_frame
@@ -163,6 +164,13 @@ def run(args):
     counts = counts_from_metadata(metadata, args.metadata)
     validate_capture_size(args.capture.stat().st_size, counts, args.stride)
     ends, ready, first_at = capture_timing(counts, args.input_rate, args.timestamp_field, metadata)
+    spatial = SpatialStart(args.stride) if args.spatial_start else None
+    if spatial and (not 2 <= len(counts) <= BANDS or args.capture.stat().st_size > MAX_BYTES or
+                    args.radius_mm or args.scans_per_frame != 1 or args.ramp_scans or args.startup_group_scans):
+        raise ValueError('spatial-start requires 2–8 scans, at most 64 MiB, radius 0 and scans-per-frame 1')
+    # Written before submitting a logical encoder scan. Its real capture
+    # timestamp remains available even if it includes rows held from scan 1.
+    logical_ends, oldest = [], []
     chunk = args.chunk_segments * args.mss - HEADER.size
     encode = [args.encoder.resolve(), str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), '--frame-events=scan', '--bcc-neighbors',
@@ -216,6 +224,11 @@ def run(args):
                 h.update(preview)
                 kind, data = pack_preview(preview) if args.compact_preview else (PREVIEW, preview)
                 publish(previews, (i + 1, kind, data))
+                if spatial:
+                    scan, first_scan = spatial.append(scan, i, i+1 == len(counts))
+                    count = len(scan) // args.stride
+                    logical_ends.append((logical_ends[-1] if logical_ends else 0) + count)
+                    oldest.append(first_scan)
                 codec.stdin.write(COUNT.pack(count))
                 codec.stdin.write(scan)
                 if args.startup_group_scans and i + 1 == args.startup_group_scans:
@@ -231,6 +244,8 @@ def run(args):
                         last_request = now
                         requests += 1
                 codec.stdin.flush()
+        if spatial and logical_ends[-1] != ends[-1]:
+            raise ValueError('incomplete spatial startup')
         return points, h.digest(), requests
 
     def collect(codec):
@@ -257,7 +272,8 @@ def run(args):
             frame, n = item
             if args.include_group_counts:
                 group_counts.append(n)
-            first, last_end, last_scan = read_scan_event(codec.stderr, last_end, last_scan, ends)
+            first, last_end, last_scan = read_scan_event(codec.stderr, last_end, last_scan, logical_ends if spatial else ends)
+            first_ready = ready[oldest[last_scan-1]] if spatial else first_at(first)
             if splitter is not None:
                 # The splitter reads a whole source frame before writing parts.
                 # Consume all of its points before writing the next source frame.
@@ -271,12 +287,12 @@ def run(args):
                     payload, size = piece
                     total += size
                     h.update(payload)
-                    publish(details, (memoryview(payload), last_scan, first_at(first), size))
+                    publish(details, (memoryview(payload), last_scan, first_ready, size))
                 if total != n:
                     raise ValueError('split frames changed the decoded point count')
             else:
                 h.update(frame)
-                publish(details, (memoryview(frame), last_scan, first_at(first), n))
+                publish(details, (memoryview(frame), last_scan, first_ready, n))
         diagnostic = codec.stderr.read()
         if codec.wait() or diagnostic:
             raise ValueError(f'encoder failed: {diagnostic[:256]!r}')
@@ -301,6 +317,7 @@ def run(args):
                 network = map_points = compressed_previews = 0
                 detail_payload = preview_payload = record_headers = 0
                 first_times = []
+                frame_sizes = []
                 current = None
                 try:
                     while True:
@@ -316,6 +333,7 @@ def run(args):
                                 try:
                                     current, last_scan, first, n = details.get_nowait()
                                     first_times.append((last_scan, first))
+                                    frame_sizes.append(n)
                                     map_points += n
                                 except queue.Empty:
                                     if source.done() and frames.done() and previews.empty() and details.empty():
@@ -387,10 +405,13 @@ def run(args):
                 detail_worst_gap_from_scan=previous_scan, detail_worst_gap_to_scan=next_scan, ramp_scans=args.ramp_scans, idle_flush_ms=args.idle_flush_ms,
                 flush_on_idle_link_ms=args.flush_on_idle_link_ms, sender_flush_requests=requests,
                 detail_buffer_mib=args.detail_buffer_mib, detail_buffer_peak_bytes=details.peak,
-                startup_group_scans=args.startup_group_scans, detail_groups=len(groups), split_grid_points=args.split_grid_points,
+                spatial_start=bool(spatial), startup_group_scans=args.startup_group_scans, detail_groups=len(groups), split_grid_points=args.split_grid_points,
                 compact_preview=args.compact_preview, morton_entropy=args.morton_entropy,
                 preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
-                decoded_map_points=decoded_points, preview_p95_ms=p95(visible_lags),
+                decoded_map_points=decoded_points,
+                detail_points_at_source_end=sum(n for n, (_, done) in zip(frame_sizes, times, strict=True)
+                                                if done <= ready[-1]),
+                first_detail_points=frame_sizes[0], preview_p95_ms=p95(visible_lags),
                 preview_max_ms=1000 * max(visible_lags), detail_decode_p95_ms=p95(detail_lags),
                 source_duration_s=ready[-1], byte_budget=math.floor(ready[-1] * 250000),
                 detail_payload_bytes=detail_payload, preview_payload_bytes=preview_payload,
@@ -418,6 +439,7 @@ if __name__ == '__main__':
     parser.add_argument('--flush-on-idle-link-ms', type=int, help='request an early group after this long without sending detailed data')
     parser.add_argument('--idle-flush-ms', type=int, help='flush buffered map points when complete scans stop arriving (POSIX)')
     parser.add_argument('--max-detail-gap-ms', type=float, help='maximum pause including startup at the detail decoder')
+    parser.add_argument('--spatial-start', action='store_true', help='progressively release X bands on a short timed capture')
     parser.add_argument('--startup-group-scans', type=int, default=0, help='send the first scan immediately, then keep the other startup scans together before using link-idle hints')
     parser.add_argument('--ramp-scans', action='store_true', help='double the initial group size from one scan to the configured cap')
     parser.add_argument('--pipeline', action='store_true')

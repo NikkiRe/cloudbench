@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from revisit_input import capture_timing, counts_from_metadata, validate_capture_size, write_scans
 from revisit_tcp import score_in_frames, score_pair
 from map_soak import read_map_frame
+from spatial_start import MAX_BYTES
 
 HERE = Path(__file__).resolve().parent
 XYZ = struct.Struct('<fffB')
@@ -24,16 +25,16 @@ PLY_TYPES = dict(char='b', int8='b', uchar='B', uint8='B', short='h', int16='h',
                  float='f', float32='f', double='d', float64='d')
 # grid mm, scans per group, grid points per part, preview samples, TCP segments per part
 PROFILES = {'balanced': (6, 20, 12000, 128, 1), 'hangar': (14, 64, 24000, 16, 4),
-            'compact-start': (12, 20, 24000, 128, 4)}
+            'compact-start': (12, 20, 24000, 128, 4), 'spatial-start': (12, 1, 24000, 128, 4)}
 STARTUP_SCANS = 8
 
 
-def select_profile(requested, scans, duration, observations):
+def select_profile(requested, scans, duration, observations, source_bytes):
     if requested != 'auto':
         return requested
     if (duration is not None and 2 <= scans <= STARTUP_SCANS and duration <= 1.0
             and observations * XYZ.size > duration * 250000):
-        return 'compact-start'
+        return 'spatial-start' if scans == STARTUP_SCANS and source_bytes <= MAX_BYTES else 'compact-start'
     return 'balanced'
 
 
@@ -204,7 +205,9 @@ def run(a):
             'timebase' in f or 'log_ns' in f for f in frames):
         raise ValueError('capture time is incomplete or has zero duration; use --rate for a simulation')
     duration = capture_timing(counts, a.rate, stamp, info)[1][-1] if a.rate or recorded else None
-    profile = select_profile(a.profile, len(counts), duration, n)
+    profile = select_profile(a.profile, len(counts), duration, n, size)
+    if profile == 'spatial-start' and duration is None:
+        raise ValueError('spatial-start requires timed input')
     grid, group, parts, samples, chunks = PROFILES[profile]
     restored = out / 'restored.xyz13'
     report = dict(source=src.name, observations=n, requested_profile=a.profile, profile=profile, grid_mm=grid,
@@ -220,7 +223,12 @@ def run(a):
                '--chunk-segments', str(chunks), '--pipeline', '--morton-entropy',
                '--idle-flush-ms', '250', '--flush-on-idle-link-ms', '350', '--detail-buffer-mib', '8',
                '--compact-preview', '--mss', '1448', '--packet-overhead-bytes', '64', '--decoded-map', restored]
-        cmd += ['--startup-group-scans', str(STARTUP_SCANS)] if profile == 'compact-start' else ['--ramp-scans']
+        if profile == 'spatial-start':
+            cmd.append('--spatial-start')
+        elif profile == 'compact-start':
+            cmd += ['--startup-group-scans', str(STARTUP_SCANS)]
+        else:
+            cmd.append('--ramp-scans')
         cmd += ['--input-rate', str(a.rate)] if a.rate else ['--timestamp-field', stamp]
         print(f'Replaying {n:,} observations over loopback TCP…', file=sys.stderr, flush=True)
         if verify:
@@ -288,7 +296,7 @@ def main():
     p.add_argument('--out', type=Path, help='new or empty output directory (default: create one)')
     p.add_argument('--build-dir', type=Path, default=HERE.parent / 'build')
     p.add_argument('--profile', choices=('auto', *PROFILES), default='auto',
-                   help='auto uses compact-start for short bandwidth-constrained captures, balanced otherwise')
+                   help='auto selects a startup profile for short bandwidth-constrained captures, balanced otherwise')
     p.add_argument('--rate', type=int, help='explicitly simulate input at this many observations/s')
     p.add_argument('--metadata', type=Path, help='scan manifest for packed binary input')
     p.add_argument('--stride', type=int, choices=(13, 19), help='packed binary record size')

@@ -1,0 +1,632 @@
+{
+  "method": "8 recorded scans per window on ARM64 macOS. Paced loopback 2 Mbit/s, estimated MSS/overhead 1448/64 plus ACK, 128 preview samples per scan. Fresh encoder, BCC grid 12 mm. One-to-one XYZ+tag comparison within 8 mm against unique observations. Timing is a single run per configuration.",
+  "windows": [
+    {
+      "scene": "cave_bag_0",
+      "window": "start",
+      "input_sha256": "bb1150b2b79e20e6bfad03c7700637df56e5e7674fbdfb599c3e7452c648a6f4",
+      "compact_start": {
+        "source_duration_s": 0.69975036,
+        "network_bytes": 170764,
+        "offered_mbps": 1.9522848119720868,
+        "detail_first_ms": 125.11004088446498,
+        "detail_worst_gap_ms": 740.4252090491354,
+        "detail_drain_ms": 593.0231398520464,
+        "detail_decode_p95_ms": 1192.9297898520463,
+        "preview_p95_ms": 10.212705898725389,
+        "decoded_map_points": 135394,
+        "quality": {
+          "reference": 135394,
+          "received": 135394,
+          "matched": 135394,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 133327,
+          "matched_rmse_m": 0.004738552784527976,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.69975036,
+        "network_bytes": 168124,
+        "offered_mbps": 1.9221026195684985,
+        "detail_first_ms": 23.79129105247557,
+        "detail_worst_gap_ms": 223.34358398802578,
+        "detail_drain_ms": 535.9763480806196,
+        "detail_decode_p95_ms": 1235.7267080806196,
+        "preview_p95_ms": 9.993431026994571,
+        "decoded_map_points": 135394,
+        "quality": {
+          "reference": 135394,
+          "received": 135394,
+          "matched": 135394,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 133329,
+          "matched_rmse_m": 0.004738572267630106,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "cave_bag_0",
+      "window": "middle",
+      "input_sha256": "9e80b1900bf792ea186aedb47704fba36240f279d8c64df1610d840c78d7f493",
+      "compact_start": {
+        "source_duration_s": 0.700014906,
+        "network_bytes": 171022,
+        "offered_mbps": 1.9544955232710428,
+        "detail_first_ms": 126.60587509162724,
+        "detail_worst_gap_ms": 737.4207919929177,
+        "detail_drain_ms": 594.4508030120018,
+        "detail_decode_p95_ms": 1194.4729550120016,
+        "preview_p95_ms": 10.58033009363031,
+        "decoded_map_points": 134926,
+        "quality": {
+          "reference": 134926,
+          "received": 134926,
+          "matched": 134926,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 132782,
+          "matched_rmse_m": 0.004747782763487836,
+          "max_shift_m": 0.007999993860721588,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.700014906,
+        "network_bytes": 168439,
+        "offered_mbps": 1.9249761518649717,
+        "detail_first_ms": 23.41712499037385,
+        "detail_worst_gap_ms": 219.91083398461342,
+        "detail_drain_ms": 524.8478029429647,
+        "detail_decode_p95_ms": 1224.8627089429647,
+        "preview_p95_ms": 9.416306912044758,
+        "decoded_map_points": 134926,
+        "quality": {
+          "reference": 134926,
+          "received": 134926,
+          "matched": 134926,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 132791,
+          "matched_rmse_m": 0.004748055927229364,
+          "max_shift_m": 0.007999993860721588,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "cave_bag_0",
+      "window": "end",
+      "input_sha256": "a2593e56722a7b672c97132b2171fc39a788465fbb1ae03cd7ec8637f6284b54",
+      "compact_start": {
+        "source_duration_s": 0.699898238,
+        "network_bytes": 171788,
+        "offered_mbps": 1.9635768821581177,
+        "detail_first_ms": 129.26379102282226,
+        "detail_worst_gap_ms": 736.8114171549678,
+        "detail_drain_ms": 598.9429702195282,
+        "detail_decode_p95_ms": 1198.9499552195282,
+        "preview_p95_ms": 12.07778817241502,
+        "decoded_map_points": 135451,
+        "quality": {
+          "reference": 135451,
+          "received": 135451,
+          "matched": 135451,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 133277,
+          "matched_rmse_m": 0.004744654251635987,
+          "max_shift_m": 0.007999986410140991,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.699898238,
+        "network_bytes": 169300,
+        "offered_mbps": 1.9351384622288477,
+        "detail_first_ms": 25.473458226770163,
+        "detail_worst_gap_ms": 221.14504198543727,
+        "detail_drain_ms": 530.8286790414656,
+        "detail_decode_p95_ms": 1230.7269170414656,
+        "preview_p95_ms": 9.478066180755363,
+        "decoded_map_points": 135451,
+        "quality": {
+          "reference": 135451,
+          "received": 135451,
+          "matched": 135451,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 133273,
+          "matched_rmse_m": 0.004744676028341301,
+          "max_shift_m": 0.007999986410140991,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "cave_bag_1",
+      "window": "start",
+      "input_sha256": "5ac59ed668ceef2073f8cfb1e2ab313983d93812fdbb1c0783e481d47dddb9e6",
+      "compact_start": {
+        "source_duration_s": 0.699956572,
+        "network_bytes": 167994,
+        "offered_mbps": 1.920050548507458,
+        "detail_first_ms": 117.4002499319613,
+        "detail_worst_gap_ms": 744.41112508066,
+        "detail_drain_ms": 577.9585530142604,
+        "detail_decode_p95_ms": 1178.0110380142603,
+        "preview_p95_ms": 10.004454897311804,
+        "decoded_map_points": 134268,
+        "quality": {
+          "reference": 134268,
+          "received": 134268,
+          "matched": 134268,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 129320,
+          "matched_rmse_m": 0.004823412109980196,
+          "max_shift_m": 0.007999997586011887,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.699956572,
+        "network_bytes": 165713,
+        "offered_mbps": 1.8939803596843718,
+        "detail_first_ms": 22.187958005815744,
+        "detail_worst_gap_ms": 220.8981669973582,
+        "detail_drain_ms": 510.11684505262656,
+        "detail_decode_p95_ms": 1210.0734170526266,
+        "preview_p95_ms": 10.109437087384709,
+        "decoded_map_points": 134268,
+        "quality": {
+          "reference": 134268,
+          "received": 134268,
+          "matched": 134268,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 129339,
+          "matched_rmse_m": 0.00482375025655944,
+          "max_shift_m": 0.007999997586011887,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "cave_bag_1",
+      "window": "middle",
+      "input_sha256": "c4d51a71ee1561855551c20c73aafb4331d58a3010b2f90e14b05e6a747c1124",
+      "compact_start": {
+        "source_duration_s": 0.70017445,
+        "network_bytes": 165529,
+        "offered_mbps": 1.89128866384656,
+        "detail_first_ms": 121.22970796190202,
+        "detail_worst_gap_ms": 740.7348749693483,
+        "detail_drain_ms": 568.4836748417497,
+        "detail_decode_p95_ms": 1168.5942028417498,
+        "preview_p95_ms": 11.393660795992494,
+        "decoded_map_points": 134093,
+        "quality": {
+          "reference": 134093,
+          "received": 134093,
+          "matched": 134093,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 129995,
+          "matched_rmse_m": 0.004806749827410691,
+          "max_shift_m": 0.007999997586011887,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.70017445,
+        "network_bytes": 163167,
+        "offered_mbps": 1.86430110381777,
+        "detail_first_ms": 22.215957986190915,
+        "detail_worst_gap_ms": 230.1754578948021,
+        "detail_drain_ms": 493.9271748892993,
+        "detail_decode_p95_ms": 1194.1016248892993,
+        "preview_p95_ms": 11.825100013336588,
+        "decoded_map_points": 134093,
+        "quality": {
+          "reference": 134093,
+          "received": 134093,
+          "matched": 134093,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 130004,
+          "matched_rmse_m": 0.004806531065558593,
+          "max_shift_m": 0.007999997586011887,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "cave_bag_1",
+      "window": "end",
+      "input_sha256": "b5a8cb93ff23228ab0115f646c5f425229ea5077aa859dd09ac524a8e4fc1821",
+      "compact_start": {
+        "source_duration_s": 0.700100074,
+        "network_bytes": 165704,
+        "offered_mbps": 1.8934893013595084,
+        "detail_first_ms": 119.80225006118417,
+        "detail_worst_gap_ms": 746.9364588614553,
+        "detail_drain_ms": 573.4240098956088,
+        "detail_decode_p95_ms": 1173.3831608956086,
+        "preview_p95_ms": 10.872326959796661,
+        "decoded_map_points": 133900,
+        "quality": {
+          "reference": 133900,
+          "received": 133900,
+          "matched": 133900,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 129747,
+          "matched_rmse_m": 0.004807437354591066,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.700100074,
+        "network_bytes": 163112,
+        "offered_mbps": 1.8638706785795884,
+        "detail_first_ms": 20.32825001515448,
+        "detail_worst_gap_ms": 221.52058384381235,
+        "detail_drain_ms": 498.68680100022357,
+        "detail_decode_p95_ms": 1198.7868750002235,
+        "preview_p95_ms": 10.149407005707156,
+        "decoded_map_points": 133900,
+        "quality": {
+          "reference": 133900,
+          "received": 133900,
+          "matched": 133900,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 129760,
+          "matched_rmse_m": 0.00480767502776582,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_2",
+      "window": "start",
+      "input_sha256": "b3fb356595afc607e76b45c802c18be14dd567ffa01881e0a5f0f0a0ba212a18",
+      "compact_start": {
+        "source_duration_s": 0.700028306,
+        "network_bytes": 207087,
+        "offered_mbps": 2.366612872365764,
+        "detail_first_ms": 143.188290996477,
+        "detail_worst_gap_ms": 776.3017499819398,
+        "detail_drain_ms": 714.067526966268,
+        "detail_decode_p95_ms": 1314.0156219662679,
+        "preview_p95_ms": 10.822164075966118,
+        "decoded_map_points": 102665,
+        "quality": {
+          "reference": 102665,
+          "received": 102665,
+          "matched": 102665,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 102266,
+          "matched_rmse_m": 0.0046524490469931675,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.700028306,
+        "network_bytes": 205816,
+        "offered_mbps": 2.3520877454346825,
+        "detail_first_ms": 31.05683415196836,
+        "detail_worst_gap_ms": 250.15662494115531,
+        "detail_drain_ms": 627.904611047292,
+        "detail_decode_p95_ms": 1327.932917047292,
+        "preview_p95_ms": 9.093328150084512,
+        "decoded_map_points": 102665,
+        "quality": {
+          "reference": 102665,
+          "received": 102665,
+          "matched": 102665,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 102266,
+          "matched_rmse_m": 0.004652411361965242,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_2",
+      "window": "middle",
+      "input_sha256": "22dd178d1d7b0bb93d9724bdcd1dffe8c7763a65621b571fe46b8e6242441860",
+      "compact_start": {
+        "source_duration_s": 0.700916444,
+        "network_bytes": 249430,
+        "offered_mbps": 2.8469013918583426,
+        "detail_first_ms": 164.39149994403124,
+        "detail_worst_gap_ms": 747.3391660023481,
+        "detail_drain_ms": 861.9610559640882,
+        "detail_decode_p95_ms": 1461.994901964088,
+        "preview_p95_ms": 10.580026976411459,
+        "decoded_map_points": 133146,
+        "quality": {
+          "reference": 133146,
+          "received": 133146,
+          "matched": 133146,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 132565,
+          "matched_rmse_m": 0.004645754376057445,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.700916444,
+        "network_bytes": 248989,
+        "offered_mbps": 2.8418679816277788,
+        "detail_first_ms": 31.447250163182616,
+        "detail_worst_gap_ms": 293.2856660336256,
+        "detail_drain_ms": 747.7551809957681,
+        "detail_decode_p95_ms": 1448.671624995768,
+        "preview_p95_ms": 13.491555999821214,
+        "decoded_map_points": 133146,
+        "quality": {
+          "reference": 133146,
+          "received": 133146,
+          "matched": 133146,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 132565,
+          "matched_rmse_m": 0.004645744676598199,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_2",
+      "window": "end",
+      "input_sha256": "86f2ee02e6b869dc9e502ff9e1c32e9316e50825d94d0b718f7b9621d4b7b315",
+      "compact_start": {
+        "source_duration_s": 0.699897346,
+        "network_bytes": 204628,
+        "offered_mbps": 2.3389487177738206,
+        "detail_first_ms": 142.54241692833602,
+        "detail_worst_gap_ms": 722.3115412052721,
+        "detail_drain_ms": 699.057570978255,
+        "detail_decode_p95_ms": 1299.165792978255,
+        "preview_p95_ms": 9.534917986837977,
+        "decoded_map_points": 106667,
+        "quality": {
+          "reference": 106667,
+          "received": 106667,
+          "matched": 106667,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 106189,
+          "matched_rmse_m": 0.00466199312880802,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.699897346,
+        "network_bytes": 203003,
+        "offered_mbps": 2.3203745653294705,
+        "detail_first_ms": 29.094667173922062,
+        "detail_worst_gap_ms": 241.5901659987867,
+        "detail_drain_ms": 604.1897370882341,
+        "detail_decode_p95_ms": 1304.087083088234,
+        "preview_p95_ms": 10.606446157396698,
+        "decoded_map_points": 106667,
+        "quality": {
+          "reference": 106667,
+          "received": 106667,
+          "matched": 106667,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 106189,
+          "matched_rmse_m": 0.004661947882037377,
+          "max_shift_m": 0.007999897003173828,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_1",
+      "window": "bag_1_0.mcap, first eight scans",
+      "input_sha256": "846fc58df68d366079af4d6961a3b0b04b45e3b830696e8f9afa7b20d8cb3726",
+      "compact_start": {
+        "source_duration_s": 0.699760844,
+        "network_bytes": 197894,
+        "offered_mbps": 2.2624186728573226,
+        "detail_first_ms": 142.42016710340977,
+        "detail_worst_gap_ms": 800.9555828757584,
+        "detail_drain_ms": 692.4201149955956,
+        "detail_decode_p95_ms": 1292.4379189955957,
+        "preview_p95_ms": 10.63058506613135,
+        "decoded_map_points": 105612,
+        "quality": {
+          "reference": 105612,
+          "received": 105612,
+          "matched": 105612,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 104915,
+          "matched_rmse_m": 0.004669085109423479,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "ordered_groups_or_exact"
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.699760844,
+        "network_bytes": 196537,
+        "offered_mbps": 2.2469048010923003,
+        "detail_first_ms": 29.987416928634048,
+        "detail_worst_gap_ms": 261.72337494790554,
+        "detail_drain_ms": 619.7426561263022,
+        "detail_decode_p95_ms": 1319.5035001263022,
+        "preview_p95_ms": 12.51445111554994,
+        "decoded_map_points": 105612,
+        "quality": {
+          "reference": 105612,
+          "received": 105612,
+          "matched": 105612,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 104931,
+          "matched_rmse_m": 0.0046692128771264,
+          "max_shift_m": 0.007999999448657036,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_1",
+      "window": "bag_1_6.mcap, first eight scans",
+      "input_sha256": "11d2d7dc992c9ba8e5caae28aeb0aa9136d72a3f5ce6ad72531f5c62959cd67f",
+      "compact_start": {
+        "source_duration_s": 0.700012555,
+        "network_bytes": 291780,
+        "offered_mbps": 3.334568763555962,
+        "detail_first_ms": 184.5934169832617,
+        "detail_worst_gap_ms": 819.7852920275182,
+        "detail_drain_ms": 1028.654944963194,
+        "detail_decode_p95_ms": 1628.711248963194,
+        "preview_p95_ms": 10.516748978810552,
+        "decoded_map_points": 120636,
+        "quality": {
+          "reference": 120636,
+          "received": 120636,
+          "matched": 120636,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 120304,
+          "matched_rmse_m": 0.0046455454369417675,
+          "max_shift_m": 0.00787404277566564,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "ordered_groups_or_exact"
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.700012555,
+        "network_bytes": 290574,
+        "offered_mbps": 3.3207861536140593,
+        "detail_first_ms": 34.958249889314175,
+        "detail_worst_gap_ms": 247.86983290687203,
+        "detail_drain_ms": 883.4804448964071,
+        "detail_decode_p95_ms": 1583.4929998964071,
+        "preview_p95_ms": 23.12331983949956,
+        "decoded_map_points": 120636,
+        "quality": {
+          "reference": 120636,
+          "received": 120636,
+          "matched": 120636,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 120304,
+          "matched_rmse_m": 0.004645545436941746,
+          "max_shift_m": 0.00787404277566564,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    },
+    {
+      "scene": "hangar_bag_1",
+      "window": "bag_1_12.mcap, first eight scans",
+      "input_sha256": "841efdcae32574331813a2abce7d42289312a87fb5e830aeb9947268cc6ee702",
+      "compact_start": {
+        "source_duration_s": 0.698935123,
+        "network_bytes": 253387,
+        "offered_mbps": 2.9002634626504524,
+        "detail_first_ms": 163.2399579975754,
+        "detail_worst_gap_ms": 831.6901249345392,
+        "detail_drain_ms": 895.3565439882833,
+        "detail_decode_p95_ms": 1494.1898709882835,
+        "preview_p95_ms": 10.350496021363966,
+        "decoded_map_points": 125144,
+        "quality": {
+          "reference": 125144,
+          "received": 125144,
+          "matched": 125144,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 124545,
+          "matched_rmse_m": 0.004659744323212784,
+          "max_shift_m": 0.007999986410140991,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "ordered_groups_or_exact"
+        }
+      },
+      "spatial_start": {
+        "source_duration_s": 0.698935123,
+        "network_bytes": 251214,
+        "offered_mbps": 2.875391340148748,
+        "detail_first_ms": 34.86737492494285,
+        "detail_worst_gap_ms": 249.1087499074638,
+        "detail_drain_ms": 761.1597100480604,
+        "detail_decode_p95_ms": 1460.0948330480605,
+        "preview_p95_ms": 19.351710027377678,
+        "decoded_map_points": 125144,
+        "quality": {
+          "reference": 125144,
+          "received": 125144,
+          "matched": 125144,
+          "missing": 0,
+          "extra": 0,
+          "shifted": 124552,
+          "matched_rmse_m": 0.004659874645355728,
+          "max_shift_m": 0.007999986410140991,
+          "reference_duplicates": 0,
+          "received_duplicates": 0,
+          "matching": "global"
+        }
+      }
+    }
+  ]
+}
