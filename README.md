@@ -345,6 +345,15 @@ python3 tools/revisit_tcp.py build/cloudrevisit build/cloudstream cave0.bin cave
 
 В C++ режим включается вызовом `set_entropy_coding(true)` у `MapUpdateEncoder` или `RevisitEncoder`. Оба конца должны понимать флаг 2 в заголовке кадров BCC. Кадры независимы, состояние вероятностей сбрасывается между кадрами.
 
+Чтобы повторить нагрузочный тест на миллионе наблюдений в секунду, задайте явно долю новой геометрии. В этой команде после первого пакета приходят 460 новых точек из каждых 2 048. `cloudquality` проверяет весь синтетический эталон, включая отсутствие дублей.
+
+```bash
+python3 tools/map_soak.py build/cloudstream --seconds 30 --batch 2048 \
+  --mode revisit --cloudrevisit build/cloudrevisit --grid-mm 14 --bcc-blocks --radius-mm 3 \
+  --new-points 460 --scans-per-frame 24 --align --cloudquality build/cloudquality \
+  --rate 1000000 --pipeline --morton-entropy --mss 1448 --packet-overhead-bytes 64 --summary-only
+```
+
 ### Два ядра и обзор текущего скана
 
 У `cloudrevisit` есть флаг `--pipeline`. Основной поток читает и сопоставляет следующий скан, пока второй поток упаковывает предыдущую группу и пишет её в выходной поток. У каждого индекса один владелец, буферы двух групп используются повторно. При фиксированной группировке порядок кадров и результат совпадают с последовательной версией. Если включён таймер сброса, границы кадров зависят от времени выполнения. Этот флаг также поддерживают `revisit_tcp.py`, `revisit_replay.py` и `map_soak.py --mode revisit`.
