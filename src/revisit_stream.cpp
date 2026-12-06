@@ -101,7 +101,8 @@ int main(int argc, char **argv) try {
     bool neighbors = false;
     uint32_t alignment_range = 0;
     uint32_t first_frame_scans = 0;
-    std::optional<uint32_t> flush_points, site_cache_mib;
+    std::optional<uint32_t> flush_points, site_cache_mib, site_radius_mm;
+    constexpr std::string_view site_radius_option = "--site-radius-mm=";
     constexpr std::string_view cache_option = "--site-cache-mib=";
     constexpr std::string_view range_option = "--align-range-mm=";
     constexpr std::string_view first_frame_option = "--first-frame-scans=";
@@ -133,6 +134,8 @@ int main(int argc, char **argv) try {
             flush_points = parse(option.substr(flush_points_option.size()));
             if (*flush_points > RevisitEncoder::max_update_bytes / MapUpdateEncoder::record_size)
                 throw std::invalid_argument("flush-points must fit in one map update");
+        } else if (option.starts_with(site_radius_option) && !site_radius_mm) {
+            site_radius_mm = parse(option.substr(site_radius_option.size()));
         } else if (option.starts_with(cache_option) && !site_cache_mib) {
             site_cache_mib = parse(option.substr(cache_option.size()));
         } else if (option.starts_with(range_option) && !alignment_range) {
@@ -147,7 +150,7 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--pipeline] [--site-cache-mib=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
+            "[--pipeline] [--site-cache-mib=N] [--site-radius-mm=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
             "[--frame-events[=scan]] [--bcc|--bcc-compact|--bcc-blocks|--bcc-neighbors]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
@@ -161,6 +164,8 @@ int main(int argc, char **argv) try {
     RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || align_yaw || alignment_range,
                            alignment_range, packing, align_yaw,
                            site_cache_mib.value_or(MapUpdateEncoder::default_site_cache_mib));
+    if (site_radius_mm)
+        encoder.set_neighbor_radius_mm(*site_radius_mm);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;
     const auto flush_ms = argc == 6 ? parse(argv[5]) : 0;
     if (!scans_per_frame)

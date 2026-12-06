@@ -62,7 +62,7 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         preview = json.loads(subprocess.check_output(
             [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
              capture, metadata, '--samples', '2', '--scans-per-frame', '2', '--pipeline',
-             '--timestamp-field', 'log_ns'], timeout=5))
+             '--timestamp-field', 'log_ns', '--site-radius-mm', '8'], timeout=5))
         assert preview['preview_scans'] == len(scans) and preview['preview_points'] == 6
         assert preview['received_map_sha256'] == hashlib.sha256(trace.stdout).hexdigest()
         received.write_bytes(send_over_tcp(wire, decoder))
@@ -101,6 +101,8 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         neighbors = json.loads(subprocess.check_output(ordered, timeout=5))
         assert neighbors['bcc_neighbors'] and neighbors['quality']['matched'] == len(expected)
         assert neighbors['site_cache_mib'] == 1
+        wider = json.loads(subprocess.check_output([*ordered, '--site-radius-mm', '10'], timeout=5))
+        assert wider['site_radius_mm'] == 10 and wider['quality']['matched'] == len(expected)
         concurrent = json.loads(subprocess.check_output([*ordered, '--pipeline'], timeout=5))
         assert concurrent['pipeline'] and not neighbors['pipeline']
         for field in ('quality', 'frames', 'map_points', 'app_bytes', 'network_bytes'):
@@ -113,6 +115,11 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         rejected = subprocess.run(paced, capture_output=True, timeout=5, text=True)
         assert rejected.returncode == 1 and 'collision_fraction' in rejected.stderr
         assert json.loads(rejected.stdout)['quality']['missing'] > 0
+        threshold = [*ordered, '--require-channel-fit', '--max-network-mbps']
+        subprocess.run([*threshold, '2'], stdout=subprocess.PIPE, check=True, timeout=5)
+        for limit, status, message in [('0.0001', 1, 'offered_network_mbps'), ('nan', 2, 'finite')]:
+            check = subprocess.run([*threshold, limit], capture_output=True, timeout=5, text=True)
+            assert check.returncode == status and message in check.stderr
         overloaded = subprocess.run(
             [*replay, '--rate', '1000000000', '--tolerance-m', '0.00434', '--require-channel-fit'],
             capture_output=True, timeout=5, text=True)

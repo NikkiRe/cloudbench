@@ -667,11 +667,14 @@ bool bcc_center(View point, int32_t step, std::span<uint8_t> center) {
     return actual_error <= (5.0 / 16) * edge_m * edge_m;
 }
 
-// The eight body diagonals and six axial neighbors of the nearest BCC site.
-constexpr std::array<GridPoint, 14> bcc_offsets{{
+// The first 14 offsets preserve the original site IDs. A wider search also
+// probes the 12 face diagonals, without expanding the per-point owner flags.
+constexpr std::array<GridPoint, 26> bcc_offsets{{
     {-1,-1,-1}, {-1,-1,1}, {-1,1,-1}, {-1,1,1},
     {1,-1,-1}, {1,-1,1}, {1,1,-1}, {1,1,1},
-    {-2,0,0}, {2,0,0}, {0,-2,0}, {0,2,0}, {0,0,-2}, {0,0,2}
+    {-2,0,0}, {2,0,0}, {0,-2,0}, {0,2,0}, {0,0,-2}, {0,0,2},
+    {-2,-2,0}, {-2,0,-2}, {-2,0,2}, {-2,2,0}, {0,-2,-2}, {0,-2,2},
+    {0,2,-2}, {0,2,2}, {2,-2,0}, {2,0,-2}, {2,0,2}, {2,2,0}
 }};
 
 bool offset_center(View nearest, int32_t step, unsigned site, std::span<uint8_t> result) {
@@ -689,7 +692,7 @@ bool offset_center(View nearest, int32_t step, unsigned site, std::span<uint8_t>
 // Sites share axis coordinates. Convert each of the 15 possible axis values
 // to the actual decoder float once, so the bound includes roundoff.
 template<class Available>
-unsigned choose_bcc_neighbor(View point, int32_t step, std::span<uint8_t> center, Available available) {
+unsigned choose_bcc_neighbor(View point, int32_t step, uint32_t radius_mm, std::span<uint8_t> center, Available available) {
     struct AxisValue {
         uint32_t bits{};
         double error = std::numeric_limits<double>::infinity();
@@ -706,14 +709,15 @@ unsigned choose_bcc_neighbor(View point, int32_t step, std::span<uint8_t> center
             }
         }
     }
-    const double edge = step / 1000.0;
+    const double reach = radius_mm / 1000.0;
     std::array<std::pair<double, unsigned>, bcc_offsets.size()> candidates;
     size_t count = 0;
-    for (unsigned index = 0; index < bcc_offsets.size(); ++index) {
+    const auto sites = radius_mm > uint32_t(step) ? bcc_offsets.size() : size_t{14};
+    for (unsigned index = 0; index < sites; ++index) {
         const auto &offset = bcc_offsets[index];
         const auto error = axes[0][offset[0] + 2].error + axes[1][offset[1] + 2].error +
                            axes[2][offset[2] + 2].error;
-        if (error <= edge * edge)
+        if (error <= reach * reach)
             candidates[count++] = {error, index};
     }
     std::sort(candidates.begin(), candidates.begin() + count);
@@ -1073,7 +1077,7 @@ MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm)
     : MapUpdateEncoder(packing, grid_mm, default_site_cache_mib) {}
 
 MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm, uint32_t site_cache_mib)
-    : packing(packing), grid_mm(grid_mm),
+    : packing(packing), grid_mm(grid_mm), neighbor_radius_mm(grid_mm),
       recent_slots(packing == MapPacking::morton_bcc_neighbors ?
           std::bit_floor(static_cast<size_t>(std::min<uint64_t>(
               (uint64_t(site_cache_mib) << 20) / sizeof(Record), no_point))) : 0) {
@@ -1081,6 +1085,11 @@ MapUpdateEncoder::MapUpdateEncoder(MapPacking packing, uint32_t grid_mm, uint32_
           "invalid map grid step");
     check(!uses_bcc(packing) || (grid_mm && !(grid_mm % 2)),
           "body-centered grid needs a positive even grid edge");
+}
+
+void MapUpdateEncoder::set_neighbor_radius_mm(uint32_t mm) {
+    check(packing == MapPacking::morton_bcc_neighbors, "site radius requires BCC neighbors");
+    neighbor_radius_mm = mm;
 }
 
 size_t MapUpdateEncoder::shard_index(size_t hash) noexcept {
@@ -1339,7 +1348,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
             if (occupied(center, found)) {
                 unsigned chosen = 0;
                 if (packing == MapPacking::morton_bcc_neighbors) {
-                    chosen = choose_bcc_neighbor(key, int32_t(grid_mm), center, [&](const Record &candidate) {
+                    chosen = choose_bcc_neighbor(key, int32_t(grid_mm), neighbor_radius_mm, center, [&](const Record &candidate) {
                         auto next = locate(candidate);
                         if (occupied(candidate, next))
                             return false;

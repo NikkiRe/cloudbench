@@ -86,6 +86,9 @@ class MapUpdateEncoder {
     explicit MapUpdateEncoder(MapPacking packing = MapPacking::millimeter,
                               std::uint32_t grid_mm = 0);
     MapUpdateEncoder(MapPacking packing, std::uint32_t grid_mm, std::uint32_t site_cache_mib);
+    // Changes the maximum displacement to an alternate site. The initial BCC
+    // rounding still has its ordinary covering radius. Configure before encoding.
+    void set_neighbor_radius_mm(std::uint32_t);
     Bytes encode(Block);
 
   private:
@@ -126,6 +129,7 @@ class MapUpdateEncoder {
     void erase_representative(const Record &) noexcept;
     MapPacking packing;
     std::uint32_t grid_mm;
+    std::uint32_t neighbor_radius_mm;
     // A site is owned by an immutable input ID. Keep recent owners in pages
     // independent of hash slots so resizing either index never copies the cache.
     static constexpr std::size_t page_slots = 1024;

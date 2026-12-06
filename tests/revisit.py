@@ -117,6 +117,32 @@ for radius in (0, 3):
         return result.stdout, result.stderr
     assert encode_trace([]) == encode_trace(['--pipeline'])
 
+# Fill the primary BCC site and the 14 legacy neighbors. Only the extended
+# search can move this observation onto the (+6,+6,0) mm face diagonal.
+origin = [(0., 0., 0., 9)]
+nearby = [(x, y, z, 9) for x in (-.003, .003) for y in (-.003, .003) for z in (-.003, .003)]
+for axis in range(3):
+    for sign in (-1, 1):
+        xyz = [0., 0., 0.]
+        xyz[axis] = sign * .006
+        nearby.append((*xyz, 9))
+first = origin + nearby
+owner, face = (.002, .002, 0., 9), (.006, .006, 0., 9)
+for cache in (0, 128):
+    command = [revisit, '13', '0', '6', '1', '--bcc-neighbors', f'--site-cache-mib={cache}']
+    default = subprocess.check_output(command, input=framed([first, [owner]]))
+    for radius, expected in ((0, owner), (6, owner), (8, face)):
+        wire = subprocess.check_output([*command, f'--site-radius-mm={radius}'],
+                                       input=framed([first, [owner]]))
+        assert decode(wire) == {point.unpack(point.pack(*p)) for p in [*first, expected]}
+        if radius == 6:
+            assert wire == default
+    restored = subprocess.check_output([*command, '--site-radius-mm=8', '--pipeline'],
+                                       input=framed([first, [owner], [face], [owner]]))
+    assert decode(restored) == {point.unpack(point.pack(*p)) for p in [*first, owner, face]}
+assert subprocess.run([revisit, '13', '0', '6', '--site-radius-mm=8'],
+                      input=b'', capture_output=True).returncode
+
 # A coherent translation resolves a nearby ambiguous pair without changing the
 # reference coordinates. Opposing translations leave the ambiguity intact.
 anchors = points(*(i * 0.05 for i in range(1, 81)))

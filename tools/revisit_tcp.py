@@ -79,6 +79,8 @@ def replay(args, counts, timing, restored, frame_counts=None):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
         encode.append(f'--align-range-mm={args.align_range_mm}')
+    if args.site_radius_mm is not None:
+        encode.append(f'--site-radius-mm={args.site_radius_mm}')
     if args.pipeline:
         encode.append('--pipeline')
     if args.site_cache_mib is not None:
@@ -151,7 +153,7 @@ def replay(args, counts, timing, restored, frame_counts=None):
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
         'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
-        'pipeline': args.pipeline, 'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib,
+        'pipeline': args.pipeline, 'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib, 'site_radius_mm': args.site_radius_mm,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
@@ -242,11 +244,12 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--site-radius-mm', type=int, help='maximum displacement for alternate BCC sites (default: grid step)')
     parser.add_argument('--pipeline', action='store_true', help='overlap scan matching with ordered frame packing')
     parser.add_argument('--site-cache-mib', type=int,
                         help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
     parser.add_argument('--bcc-neighbors', action='store_true',
-                        help='try adjacent free BCC sites up to one grid edge from the observation')
+                        help='try adjacent free BCC sites within the alternate site radius')
     parser.add_argument('--bcc-blocks', action='store_true',
                         help='also try packing exact millimeter exceptions in 4 mm blocks')
     parser.add_argument('--scans-per-frame', type=int, default=8)
@@ -271,10 +274,13 @@ def main():
                         help='fail above this P95 from scan readiness to delivery')
     parser.add_argument('--max-drain-ms', type=float)
     parser.add_argument('--max-rss-mib', type=float, help='maximum peak RSS for either live codec')
+    parser.add_argument('--max-network-mbps', type=float, help='maximum average offered network traffic, including modeled headers and ACKs')
     parser.add_argument('--require-channel-fit', action='store_true',
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
+    if args.site_radius_mm is not None and (not args.bcc_neighbors or not 0 <= args.site_radius_mm < 2**32):
+        parser.error('--site-radius-mm needs BCC neighbors and an unsigned millimeter value')
     if args.site_cache_mib is not None and (not 0 <= args.site_cache_mib < 2**32 or
                                             not args.bcc_neighbors):
         parser.error('--site-cache-mib needs BCC neighbors and an unsigned 32-bit MiB value')
@@ -306,10 +312,15 @@ def main():
     if not args.fused_reference and (args.max_collision_fraction is not None or args.tolerance_m or
                                      args.cloudquality or args.ordered_reference or args.reference_stride != 13):
         parser.error('reference options require --fused-reference')
+    bitrate_limit = args.max_network_mbps
+    if bitrate_limit is not None and (not math.isfinite(bitrate_limit) or bitrate_limit <= 0):
+        parser.error('max-network-mbps must be finite and positive')
+    if args.require_channel_fit:
+        bitrate_limit = min(args.channel_mbps, bitrate_limit) if bitrate_limit is not None else args.channel_mbps
     basis = 'first_point' if args.rate is not None else 'first_scan'
     limits = {f'p95_from_{basis}_ms': args.max_p95_ms, 'drain_ms': args.max_drain_ms,
               'p95_from_scan_ready_ms': args.max_scan_ready_p95_ms,
-              'offered_network_mbps': args.channel_mbps if args.require_channel_fit else None}
+              'offered_network_mbps': bitrate_limit}
     if any(limit is not None and (not math.isfinite(limit) or limit < 0) for limit in limits.values()):
         parser.error('time limits must be finite and nonnegative')
     if args.max_rss_mib is not None and (not math.isfinite(args.max_rss_mib) or args.max_rss_mib <= 0):

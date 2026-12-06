@@ -83,6 +83,8 @@ def replay(args, framed, wire, restored, radius, grid, group, flush_points, even
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm and radius:
         encode.append(f'--align-range-mm={args.align_range_mm}')
+    if args.site_radius_mm is not None:
+        encode.append(f'--site-radius-mm={args.site_radius_mm}')
     if args.pipeline:
         encode.append('--pipeline')
     if args.site_cache_mib is not None:
@@ -157,7 +159,7 @@ def measure(args, counts, work, scorer, reference, timing):
                    'encode_elapsed_over_input', 'decode_elapsed_over_input', 'modeled_first_frame_ms',
                    'modeled_scan_ready_p95_ms']
     header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw',
-               'first_frame_scans', 'flush_points', 'bcc_blocks', 'bcc_neighbors', 'site_cache_mib', 'pipeline']
+               'first_frame_scans', 'flush_points', 'bcc_blocks', 'bcc_neighbors', 'site_cache_mib', 'pipeline', 'site_radius_mm']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
@@ -233,7 +235,7 @@ def measure(args, counts, work, scorer, reference, timing):
                     'flush_points': flush_points,
                     'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
-                    'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib, 'pipeline': args.pipeline,
+                    'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib, 'site_radius_mm': args.site_radius_mm, 'pipeline': args.pipeline,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
                     'modeled_first_frame_ms': first_frame_ms,
                     'modeled_scan_ready_p95_ms': scan_p95,
@@ -243,7 +245,7 @@ def measure(args, counts, work, scorer, reference, timing):
                 }
         row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
                 int(passed), int(yaw), args.first_frame_scans, flush_points, int(args.bcc_blocks),
-                int(args.bcc_neighbors), args.site_cache_mib, int(args.pipeline)]
+                int(args.bcc_neighbors), args.site_cache_mib, int(args.pipeline), args.site_radius_mm]
         writer.writerow(row)
         sys.stdout.flush()
     return failed, recommended
@@ -262,11 +264,12 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--site-radius-mm', type=int, help='maximum displacement for alternate BCC sites (default: grid step)')
     parser.add_argument('--pipeline', action='store_true', help='overlap scan matching with ordered frame packing')
     parser.add_argument('--site-cache-mib', type=int,
                         help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
     parser.add_argument('--bcc-neighbors', action='store_true',
-                        help='try adjacent free BCC sites up to one grid edge from the observation')
+                        help='try adjacent free BCC sites within the alternate site radius')
     parser.add_argument('--bcc-blocks', action='store_true',
                         help='also try packing exact millimeter exceptions in 4 mm blocks')
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
@@ -309,6 +312,8 @@ def main():
                         help='fail if either codec process exceeds this peak RSS in MiB')
     add_network_options(parser)
     args = parser.parse_args()
+    if args.site_radius_mm is not None and (not args.bcc_neighbors or not 0 <= args.site_radius_mm < 2**32):
+        parser.error('--site-radius-mm needs BCC neighbors and an unsigned millimeter value')
     if args.site_cache_mib is not None and (not 0 <= args.site_cache_mib < 2**32 or
                                             not args.bcc_neighbors):
         parser.error('--site-cache-mib needs BCC neighbors and an unsigned 32-bit MiB value')

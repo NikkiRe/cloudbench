@@ -93,6 +93,8 @@ def run(args):
     encode = [args.encoder.resolve(), str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), '--frame-events=scan', '--bcc-neighbors',
               f'--site-cache-mib={args.site_cache_mib}']
+    if args.site_radius_mm is not None:
+        encode.append(f'--site-radius-mm={args.site_radius_mm}')
     if args.radius_mm:
         encode.append('--align')
     if args.pipeline:
@@ -226,6 +228,7 @@ if __name__ == '__main__':
     parser.add_argument('--radius-mm', type=int, default=2)
     parser.add_argument('--grid-mm', type=int, default=8)
     parser.add_argument('--scans-per-frame', type=int, default=12)
+    parser.add_argument('--site-radius-mm', type=int, help='maximum displacement for alternate BCC sites (default: grid step)')
     parser.add_argument('--site-cache-mib', type=int, default=128)
     parser.add_argument('--decoded-map', type=Path, help='save detailed XYZ+tag for independent scoring')
     parser.add_argument('--require-channel-fit', action='store_true')
@@ -238,6 +241,8 @@ if __name__ == '__main__':
     if not (0 <= args.radius_mm < 2**32 and 0 < args.grid_mm <= 2**28 and not args.grid_mm % 2 and
             0 < args.scans_per_frame < 2**32 and 0 <= args.site_cache_mib < 2**32):
         parser.error('invalid encoder options')
+    if args.site_radius_mm is not None and not 0 <= args.site_radius_mm < 2**32:
+        parser.error('invalid alternate BCC site radius')
     if args.max_preview_p95_ms is not None and not 0 < args.max_preview_p95_ms < math.inf:
         parser.error('expected a finite positive preview latency limit')
     if args.decoded_map and any(args.decoded_map.resolve() == path.resolve() or
