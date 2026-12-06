@@ -277,6 +277,41 @@ def check_bcc():
         assert original[3] == rounded[3] and math.dist(original[:3], rounded[:3]) <= 0.008
 
 
+def check_bcc_neighbors():
+    a = (0.0004, 0.0005, 0.0006, 7)
+    b = (-0.0, 0.002, 0.002, 7)
+    origin = (0.0, 0.0, 0.0, 7)
+    alternate = (-0.004, 0.004, 0.004, 7)
+    encode = [STREAM, 'encode', 'map-bcc-neighbors', '13']
+    decode = [STREAM, 'decode', 'map']
+    def restore(points, batch):
+        wire = subprocess.check_output([*encode, str(batch), '8'], input=tagged(points))
+        return subprocess.check_output(decode, input=wire)
+
+    # Both points round to the origin. A later exact hit on either occupied
+    # site must release its original owner, including the sign bit of zero.
+    for batch in (1, 2, 8):
+        prefix = restore([a, b], batch)
+        assert set(XYZ_TAG.iter_unpack(prefix)) == set(XYZ_TAG.iter_unpack(tagged([origin, alternate])))
+        points = [a, b, alternate, origin, a, b, (*b[:3], 8)]
+        result = restore(points, batch)
+        records = [result[i:i + 13] for i in range(0, len(result), 13)]
+        assert len(records) == len(set(records)) == 5
+        assert all(XYZ_TAG.pack(*point) in records for point in (a, b, alternate, origin))
+        assert records.count(XYZ_TAG.pack(0, 0, 0, 8)) == 1
+
+    # Exhaust neighboring sites, including negative cells and arbitrary floats.
+    rng = random.Random(1968)
+    dense = [(rng.uniform(-0.02, 0.02), rng.uniform(-0.02, 0.02),
+              rng.uniform(-0.02, 0.02), i % 3) for i in range(450)]
+    for batch in (13, len(dense)):
+        output = restore(dense + dense, batch)
+        assert len(output) == len(dense) * 13
+        assert len(set(XYZ_TAG.iter_unpack(output))) == len(dense)
+        quality = score(tagged(dense), output, '--tolerance-m', '0.008')
+        assert quality['missing'] == quality['extra'] == '0'
+
+
 def check_bcc_compact_exceptions():
     rng = random.Random(7405)
     offsets = [(x, y, z) for x in range(-3, 4) for y in range(-3, 4) for z in range(-3, 4)]
@@ -370,6 +405,7 @@ if __name__ == '__main__':
     check_grid_representative_growth()
     check_fused_replay()
     check_bcc()
+    check_bcc_neighbors()
     check_bcc_compact_exceptions()
     check_bcc_blocks()
     check_signed_zero_representative()

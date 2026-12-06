@@ -83,7 +83,9 @@ def replay(args, framed, wire, restored, radius, grid, group, flush_points, even
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm and radius:
         encode.append(f'--align-range-mm={args.align_range_mm}')
-    if args.bcc_blocks:
+    if args.bcc_neighbors:
+        encode.append('--bcc-neighbors')
+    elif args.bcc_blocks:
         encode.append('--bcc-blocks')
     elif args.bcc:
         encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
@@ -151,7 +153,7 @@ def measure(args, counts, work, scorer, reference, timing):
                    'encode_elapsed_over_input', 'decode_elapsed_over_input', 'modeled_first_frame_ms',
                    'modeled_scan_ready_p95_ms']
     header += ['bcc', 'mss', 'packet_overhead_bytes', 'bcc_compact', 'within_limits', 'align_yaw',
-               'first_frame_scans', 'flush_points', 'bcc_blocks']
+               'first_frame_scans', 'flush_points', 'bcc_blocks', 'bcc_neighbors']
     writer.writerow(header)
     observed = sum(counts)
     failed = []
@@ -227,6 +229,7 @@ def measure(args, counts, work, scorer, reference, timing):
                     'flush_points': flush_points,
                     'align': alignment, 'align_range_mm': alignment_range, 'align_yaw': yaw,
                     'bcc': args.bcc, 'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
+                    'bcc_neighbors': args.bcc_neighbors,
                     'modeled_network_mbps': rate, 'modeled_p95_ms': p95, 'modeled_drain_ms': drain,
                     'modeled_first_frame_ms': first_frame_ms,
                     'modeled_scan_ready_p95_ms': scan_p95,
@@ -235,7 +238,8 @@ def measure(args, counts, work, scorer, reference, timing):
                     'collision_fraction': collisions,
                 }
         row += [int(args.bcc), args.mss, args.packet_overhead_bytes, int(args.bcc_compact),
-                int(passed), int(yaw), args.first_frame_scans, flush_points, int(args.bcc_blocks)]
+                int(passed), int(yaw), args.first_frame_scans, flush_points, int(args.bcc_blocks),
+                int(args.bcc_neighbors)]
         writer.writerow(row)
         sys.stdout.flush()
     return failed, recommended
@@ -254,6 +258,8 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--bcc-neighbors', action='store_true',
+                        help='try adjacent free BCC sites up to one grid edge from the observation')
     parser.add_argument('--bcc-blocks', action='store_true',
                         help='also try packing exact millimeter exceptions in 4 mm blocks')
     parser.add_argument('--scans-per-frame', type=int, nargs='+', default=[1],
@@ -299,6 +305,7 @@ def main():
     if args.recommend_quality and not args.fused_reference:
         parser.error('--recommend-quality requires --fused-reference')
     args.recommend = args.recommend or args.recommend_quality
+    args.bcc_blocks = args.bcc_blocks or args.bcc_neighbors
     args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)

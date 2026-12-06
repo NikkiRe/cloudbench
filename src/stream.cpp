@@ -8,11 +8,12 @@ using namespace cloudbench;
 int main(int argc, char **argv) try {
     if (argc < 3)
         throw std::invalid_argument("cloudstream encode CODEC STRIDE [BATCH] | "
-                                    "cloudstream encode map-grid|map-bcc|map-bcc-compact|map-bcc-blocks STRIDE BATCH STEP_MM | "
+                                    "cloudstream encode map-grid|map-bcc|map-bcc-compact|map-bcc-blocks|map-bcc-neighbors STRIDE BATCH STEP_MM | "
                                     "cloudstream decode CODEC");
     const auto mode_name = std::string_view(argv[2]);
     const bool bcc_compact = mode_name == "map-bcc-compact";
-    const bool bcc_blocks = mode_name == "map-bcc-blocks";
+    const bool neighbors = mode_name == "map-bcc-neighbors";
+    const bool bcc_blocks = neighbors || mode_name == "map-bcc-blocks";
     const bool bcc = mode_name == "map-bcc" || bcc_compact || bcc_blocks;
     const bool grid = mode_name == "map-grid" || bcc;
     const bool morton = mode_name == "map-morton" || grid;
@@ -38,7 +39,8 @@ int main(int argc, char **argv) try {
     const auto step = grid ? std::stoull(argv[5]) : 0;
     if (grid && (!step || step > std::numeric_limits<uint32_t>::max()))
         throw std::invalid_argument("invalid map grid step");
-    const auto packing = bcc_blocks ? MapPacking::morton_bcc_blocks :
+    const auto packing = neighbors ? MapPacking::morton_bcc_neighbors :
+                         bcc_blocks ? MapPacking::morton_bcc_blocks :
                          bcc_compact ? MapPacking::morton_bcc_compact :
                          bcc ? MapPacking::morton_bcc :
                          morton ? MapPacking::morton : MapPacking::millimeter;

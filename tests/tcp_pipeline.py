@@ -86,6 +86,15 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         blocks = json.loads(subprocess.check_output(
             [*paced, '--grid-mm', '14', '--bcc-blocks', '--tolerance-m', '0.008'], timeout=5))
         assert blocks['bcc_blocks'] and blocks['quality']['matched'] == len(expected)
+        ordered = [*paced, '--grid-mm', '8', '--bcc-neighbors', '--tolerance-m', '0.008',
+                   '--scans-per-frame', '1', '--ordered-reference']
+        neighbors = json.loads(subprocess.check_output(ordered, timeout=5))
+        assert neighbors['bcc_neighbors'] and neighbors['quality']['matched'] == len(expected)
+        assert neighbors['quality']['matching'] == 'ordered_frames'
+        reverse = work / 'reverse.xyz13'
+        reverse.write_bytes(b''.join(XYZ_TAG.pack(*point) for point in reversed(expected)))
+        fallback = json.loads(subprocess.check_output([*ordered, '--fused-reference', reverse], timeout=5))
+        assert fallback['quality']['matching'] == 'global' and fallback['quality']['matched'] == len(expected)
         rejected = subprocess.run(paced, capture_output=True, timeout=5, text=True)
         assert rejected.returncode == 1 and 'collision_fraction' in rejected.stderr
         assert json.loads(rejected.stdout)['quality']['missing'] > 0

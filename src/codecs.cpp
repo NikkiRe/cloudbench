@@ -667,6 +667,70 @@ bool bcc_center(View point, int32_t step, std::span<uint8_t> center) {
     return actual_error <= (5.0 / 16) * edge_m * edge_m;
 }
 
+// The eight body diagonals and six axial neighbors of the nearest BCC site.
+constexpr std::array<GridPoint, 14> bcc_offsets{{
+    {-1,-1,-1}, {-1,-1,1}, {-1,1,-1}, {-1,1,1},
+    {1,-1,-1}, {1,-1,1}, {1,1,-1}, {1,1,1},
+    {-2,0,0}, {2,0,0}, {0,-2,0}, {0,2,0}, {0,0,-2}, {0,0,2}
+}};
+
+bool offset_center(View nearest, int32_t step, unsigned site, std::span<uint8_t> result) {
+    for (size_t axis = 0; axis < 3; ++axis) {
+        const auto base = std::round(double(std::bit_cast<float>(read32(nearest, axis * 4))) * 1000);
+        uint32_t bits;
+        if (!grid_coordinate_bits(base + bcc_offsets[site - 1][axis] * (step / 2), bits))
+            return false;
+        put32(result, axis * 4, bits);
+    }
+    result[12] = nearest[12];
+    return true;
+}
+
+// Sites share axis coordinates. Convert each of the 15 possible axis values
+// to the actual decoder float once, so the bound includes roundoff.
+template<class Available>
+unsigned choose_bcc_neighbor(View point, int32_t step, std::span<uint8_t> center, Available available) {
+    struct AxisValue {
+        uint32_t bits{};
+        double error = std::numeric_limits<double>::infinity();
+    };
+    std::array<std::array<AxisValue, 5>, 3> axes;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        const auto base = std::round(double(std::bit_cast<float>(read32(center, axis * 4))) * 1000);
+        const double observed = std::bit_cast<float>(read32(point, axis * 4));
+        for (int offset = -2; offset <= 2; ++offset) {
+            auto &value = axes[axis][offset + 2];
+            if (grid_coordinate_bits(base + offset * (step / 2), value.bits)) {
+                const auto diff = observed - std::bit_cast<float>(value.bits);
+                value.error = diff * diff;
+            }
+        }
+    }
+    const double edge = step / 1000.0;
+    std::array<std::pair<double, unsigned>, bcc_offsets.size()> candidates;
+    size_t count = 0;
+    for (unsigned index = 0; index < bcc_offsets.size(); ++index) {
+        const auto &offset = bcc_offsets[index];
+        const auto error = axes[0][offset[0] + 2].error + axes[1][offset[1] + 2].error +
+                           axes[2][offset[2] + 2].error;
+        if (error <= edge * edge)
+            candidates[count++] = {error, index};
+    }
+    std::sort(candidates.begin(), candidates.begin() + count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto index = candidates[i].second;
+        std::array<uint8_t, map_stride> candidate;
+        for (size_t axis = 0; axis < 3; ++axis)
+            put32(candidate, axis * 4, axes[axis][bcc_offsets[index][axis] + 2].bits);
+        candidate[12] = center[12];
+        if (available(candidate)) {
+            std::ranges::copy(candidate, center.begin());
+            return index + 1;
+        }
+    }
+    return 0;
+}
+
 bool grid_center(View point, int32_t step, std::span<uint8_t> center, bool bcc) {
     center[12] = point[12];
     if (bcc)
@@ -688,7 +752,7 @@ constexpr size_t float_order_min_points = 128;
 
 bool uses_bcc(MapPacking packing) {
     return packing == MapPacking::morton_bcc || packing == MapPacking::morton_bcc_compact ||
-           packing == MapPacking::morton_bcc_blocks;
+           packing == MapPacking::morton_bcc_blocks || packing == MapPacking::morton_bcc_neighbors;
 }
 
 bool has_exact_morton(unsigned method) {
@@ -834,7 +898,7 @@ Bytes pack_rounded_map(View centers, View exceptions, uint32_t step, MapPacking 
     append32(data, grid.size());
     data.insert(data.end(), grid.begin(), grid.end());
     auto payload = compress_exact_tail(data, remainder);
-    const auto try_blocks = packing == MapPacking::morton_bcc_blocks;
+    const auto try_blocks = packing == MapPacking::morton_bcc_blocks || packing == MapPacking::morton_bcc_neighbors;
     if (packing == MapPacking::morton_bcc_compact || try_blocks) {
         auto [split, method] = compress_split_exceptions(data, remainder, payload, try_blocks);
         if (!split.empty() && split.size() < payload.size())
@@ -1020,7 +1084,7 @@ size_t MapUpdateEncoder::shard_index(size_t hash) noexcept {
 MapUpdateEncoder::Record MapUpdateEncoder::StoredPoint::original() const noexcept {
     auto record = key;
     for (size_t axis = 0; axis < 3; ++axis)
-        if (negative_zero_axes & (1u << axis))
+        if (flags & (1u << axis))
             record[axis * 4 + 3] = 0x80;
     return record;
 }
@@ -1068,9 +1132,11 @@ size_t MapUpdateEncoder::representative_slot(const RepresentativeShard &shard,
     while (shard.hashes[index]) {
         if (shard.hashes[index] == hash) {
             Record reconstructed;
-            if (grid_center(stored_points[shard.point_ids[index]].key, int32_t(grid_mm), reconstructed,
+            const auto &owner = stored_points[shard.point_ids[index]];
+            if (grid_center(owner.key, int32_t(grid_mm), reconstructed,
                             uses_bcc(packing)) &&
-                reconstructed == center)
+                (!(owner.flags >> 3) || offset_center(reconstructed, int32_t(grid_mm), owner.flags >> 3,
+                                                      reconstructed)) && reconstructed == center)
                 break;
         }
         index = (index + 1) & mask;
@@ -1161,7 +1227,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
             // +0 and -0 denote the same position; transmit the first sample.
             if (bits == 0x80000000u) {
                 key[axis + 3] = 0;
-                stored.negative_zero_axes |= 1u << (axis / 4);
+                stored.flags |= 1u << (axis / 4);
             }
         }
         const auto hash = Hash{}(key);
@@ -1189,48 +1255,75 @@ Bytes MapUpdateEncoder::encode(Block block) {
             append(exceptions, original);
             continue;
         }
-        const auto full_hash = Hash{}(center);
         const auto center_capacity = pending_centers.point_ids.size();
-        auto center_slot = center_capacity ? slot(new_representatives, pending_centers.point_ids,
-                                                  center, full_hash) : 0;
-        const auto current = center_capacity ? pending_centers.point_ids[center_slot] : no_point;
-        const auto center_hash = representative_hash(full_hash);
-        const auto center_shard = representative_shard(center_hash);
-        const auto &shard = representatives[center_shard];
-        PointId previous = no_point;
-        if (!shard.hashes.empty()) {
-            const auto index = representative_slot(shard, center, center_hash);
-            if (shard.hashes[index])
-                previous = shard.point_ids[index];
-        }
+        struct Site {
+            size_t hash, slot, shard;
+            uint32_t fingerprint;
+            PointId current, previous;
+        };
+        const auto locate = [&](const Record &site) {
+            const auto hash = Hash{}(site);
+            const auto local = center_capacity ? slot(new_representatives, pending_centers.point_ids,
+                                                       site, hash) : 0;
+            const auto fingerprint = representative_hash(hash);
+            const auto group = representative_shard(fingerprint);
+            const auto &shard = representatives[group];
+            PointId previous = no_point;
+            if (!shard.hashes.empty()) {
+                const auto index = representative_slot(shard, site, fingerprint);
+                if (shard.hashes[index])
+                    previous = shard.point_ids[index];
+            }
+            return Site{hash, local, group, fingerprint,
+                        center_capacity ? pending_centers.point_ids[local] : no_point, previous};
+        };
+        const auto occupied = [&](const Record &site, const Site &found) {
+            return found.current != no_point || found.previous != no_point ||
+                   contains(pending_points, pending, site, found.hash) ||
+                   contains(stored_points, seen[shard_index(found.hash)], site, found.hash);
+        };
+        auto found = locate(center);
         if (key == center) {
             // The center may have been used for an earlier point. Emit that
             // point's original position so the map now contains both positions.
-            if (current != no_point) {
-                auto &representative = new_representatives[current];
+            if (found.current != no_point) {
+                auto &representative = new_representatives[found.current];
                 append(exceptions, pending_points[representative.original].original());
                 // Keep the lookup slot. The exact center now occupies it for
                 // the rest of the frame, and the old owner must be restored.
                 representative.original = no_point;
-                --center_counts[center_shard];
-            } else if (previous != no_point) {
-                append(exceptions, stored_points[previous].original());
+                --center_counts[found.shard];
+            } else if (found.previous != no_point) {
+                append(exceptions, stored_points[found.previous].original());
                 resolved.push_back(center);
             } else {
                 append(updates, center);
             }
-        } else if (current != no_point || previous != no_point ||
-                   contains(pending_points, pending, center, full_hash) ||
-                   contains(stored_points, seen[shard_index(full_hash)], center, full_hash)) {
-            append(exceptions, original);
         } else {
+            if (occupied(center, found)) {
+                unsigned chosen = 0;
+                if (packing == MapPacking::morton_bcc_neighbors) {
+                    chosen = choose_bcc_neighbor(key, int32_t(grid_mm), center, [&](const Record &candidate) {
+                        auto next = locate(candidate);
+                        if (occupied(candidate, next))
+                            return false;
+                        found = next;
+                        return true;
+                    });
+                }
+                if (!chosen) {
+                    append(exceptions, original);
+                    continue;
+                }
+                pending_points[pending_id].flags |= uint8_t(chosen << 3);
+            }
             reserve_points(pending_centers, new_representatives, new_representatives.size() + 1);
             if (pending_centers.point_ids.size() != center_capacity)
-                center_slot = slot(new_representatives, pending_centers.point_ids, center, full_hash);
+                found.slot = slot(new_representatives, pending_centers.point_ids, center, found.hash);
             const auto id = static_cast<PointId>(new_representatives.size());
-            new_representatives.push_back({center, pending_id, center_hash});
-            pending_centers.point_ids[center_slot] = id;
-            ++center_counts[center_shard];
+            new_representatives.push_back({center, pending_id, found.fingerprint});
+            pending_centers.point_ids[found.slot] = id;
+            ++center_counts[found.shard];
             append(updates, center);
         }
     }

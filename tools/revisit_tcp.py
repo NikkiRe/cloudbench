@@ -67,7 +67,7 @@ def receive_map(source, output, expected, start, timing):
     return received, samples, scan_samples, first_delivery, last_delivery
 
 
-def replay(args, counts, timing, restored):
+def replay(args, counts, timing, restored, frame_counts=None):
     ends, ready, _ = timing
     encode = [args.cloudrevisit, str(args.stride), str(args.radius_mm), str(args.grid_mm),
               str(args.scans_per_frame), str(args.flush_ms), '--frame-events']
@@ -79,7 +79,9 @@ def replay(args, counts, timing, restored):
         encode.append('--align-yaw' if args.align_yaw else '--align')
     if args.align_range_mm:
         encode.append(f'--align-range-mm={args.align_range_mm}')
-    if args.bcc_blocks:
+    if args.bcc_neighbors:
+        encode.append('--bcc-neighbors')
+    elif args.bcc_blocks:
         encode.append('--bcc-blocks')
     elif args.bcc:
         encode.append('--bcc-compact' if args.bcc_compact else '--bcc')
@@ -116,6 +118,8 @@ def replay(args, counts, timing, restored):
                         app_bytes += len(frame)
                         frames += 1
                         sent_points += count
+                        if frame_counts is not None:
+                            frame_counts.append(count)
                         if receiving.done():
                             receiving.result()
                     outbound.shutdown(socket.SHUT_WR)
@@ -143,6 +147,7 @@ def replay(args, counts, timing, restored):
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
         'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
+        'bcc_neighbors': args.bcc_neighbors,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
@@ -161,17 +166,55 @@ def replay(args, counts, timing, restored):
     }
 
 
-def score(args, restored, received):
-    binary = args.cloudquality or args.cloudstream.with_name('cloudquality' + args.cloudstream.suffix)
+def score_pair(binary, reference, restored, tolerance, stride):
     scored = subprocess.check_output(
-        [binary, 'tagged', args.fused_reference, restored, str(args.tolerance_m),
-         str(args.reference_stride)], text=True)
+        [binary, 'tagged', reference, restored, str(tolerance), str(stride)], text=True)
     result = next(csv.DictReader(scored.splitlines()))
     for key in ('reference', 'received', 'matched', 'missing', 'extra', 'shifted',
                 'reference_duplicates', 'received_duplicates'):
         result[key] = int(result[key])
     for key in ('matched_rmse_m', 'max_shift_m'):
         result[key] = float(result[key])
+    return result
+
+
+def score_in_frames(binary, args, restored, frame_counts):
+    # Disjoint, complete frame matchings prove a complete global matching.
+    # A separate exact scan counts duplicates across frame boundaries.
+    reference = args.fused_reference
+    if reference.stat().st_size != sum(frame_counts) * args.reference_stride:
+        return None
+    totals = score_pair(binary, reference, restored, 0, args.reference_stride)
+    if totals['reference_duplicates'] or totals['received_duplicates']:
+        return None
+    if not totals['missing'] or not args.tolerance_m:
+        return totals
+    expected_part = restored.with_name('reference-part')
+    actual_part = restored.with_name('received-part')
+    shifted = 0
+    squared_sum = maximum = 0.0
+    with reference.open('rb') as expected, restored.open('rb') as actual:
+        for count in frame_counts:
+            expected_part.write_bytes(expected.read(count * args.reference_stride))
+            actual_part.write_bytes(actual.read(count * 13))
+            part = score_pair(binary, expected_part, actual_part, args.tolerance_m, args.reference_stride)
+            if part['matched'] != count:
+                return None
+            shifted += part['shifted']
+            maximum = max(maximum, part['max_shift_m'])
+            squared_sum += count * part['matched_rmse_m'] ** 2
+    return totals | {'matched': totals['reference'], 'missing': 0, 'extra': 0, 'shifted': shifted,
+                     'max_shift_m': maximum, 'matched_rmse_m': math.sqrt(squared_sum / totals['reference'])}
+
+
+def score(args, restored, received, frame_counts):
+    binary = args.cloudquality or args.cloudstream.with_name('cloudquality' + args.cloudstream.suffix)
+    result = score_in_frames(binary, args, restored, frame_counts) if frame_counts is not None else None
+    if result is None:
+        result = score_pair(binary, args.fused_reference, restored, args.tolerance_m, args.reference_stride)
+        result['matching'] = 'global'
+    else:
+        result['matching'] = 'ordered_frames'
     if result['received'] != received or not result['reference']:
         raise ValueError('scored map counts disagree with the capture or reference')
     result['collision_fraction'] = (result['missing'] + result['extra']) / result['reference']
@@ -195,6 +238,8 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
+    parser.add_argument('--bcc-neighbors', action='store_true',
+                        help='try adjacent free BCC sites up to one grid edge from the observation')
     parser.add_argument('--bcc-blocks', action='store_true',
                         help='also try packing exact millimeter exceptions in 4 mm blocks')
     parser.add_argument('--scans-per-frame', type=int, default=8)
@@ -208,6 +253,8 @@ def main():
                         help='also fit a small rotation around Z')
     parser.add_argument('--align-range-mm', type=int)
     parser.add_argument('--fused-reference', type=Path)
+    parser.add_argument('--ordered-reference', action='store_true',
+                        help='try disjoint frame matches against a reference in first-observation order')
     parser.add_argument('--cloudquality', type=Path)
     parser.add_argument('--reference-stride', type=int, choices=(13, 19), default=13)
     parser.add_argument('--tolerance-m', type=float, default=0.0)
@@ -221,6 +268,7 @@ def main():
                         help='fail if average offered traffic exceeds the shaped channel')
     add_network_options(parser)
     args = parser.parse_args()
+    args.bcc_blocks = args.bcc_blocks or args.bcc_neighbors
     args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)
@@ -246,7 +294,7 @@ def main():
     if args.max_collision_fraction is not None and not 0 <= args.max_collision_fraction <= 1:
         parser.error('collision fraction must be in [0, 1]')
     if not args.fused_reference and (args.max_collision_fraction is not None or args.tolerance_m or
-                                     args.cloudquality or args.reference_stride != 13):
+                                     args.cloudquality or args.ordered_reference or args.reference_stride != 13):
         parser.error('reference options require --fused-reference')
     basis = 'first_point' if args.rate is not None else 'first_scan'
     limits = {f'p95_from_{basis}_ms': args.max_p95_ms, 'drain_ms': args.max_drain_ms,
@@ -269,7 +317,8 @@ def main():
                 raise ValueError('fused-reference must contain complete tagged records')
         with TemporaryDirectory(prefix='cloudbench-tcp-') as work:
             restored = Path(work) / 'map.xyz13'
-            result = replay(args, counts, timing, restored)
+            frame_counts = [] if args.ordered_reference else None
+            result = replay(args, counts, timing, restored, frame_counts)
             if args.max_rss_mib is not None:
                 for role in ('sender', 'receiver'):
                     peak = result[f'peak_{role}_rss_kib']
@@ -279,7 +328,7 @@ def main():
                     result[field] = peak / 1024
                     limits[field] = args.max_rss_mib
             if args.fused_reference:
-                result['quality'] = score(args, restored, result['map_points'])
+                result['quality'] = score(args, restored, result['map_points'], frame_counts)
                 limits['collision_fraction'] = args.max_collision_fraction
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(2, f'{error}\n')

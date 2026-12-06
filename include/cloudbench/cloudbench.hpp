@@ -71,7 +71,7 @@ class DedupCodec final : public Codec {
     Decoded decode(View) const override;
 };
 
-enum class MapPacking { millimeter, morton, morton_bcc, morton_bcc_compact, morton_bcc_blocks };
+enum class MapPacking { millimeter, morton, morton_bcc, morton_bcc_compact, morton_bcc_blocks, morton_bcc_neighbors };
 
 // One encoder per ordered map stream. Positions must already share a frame.
 // Input is packed XYZ+tag (13 bytes) or packed Livox (19 bytes). Output is a
@@ -95,7 +95,8 @@ class MapUpdateEncoder {
     static constexpr PointId no_point = std::numeric_limits<PointId>::max();
     struct StoredPoint {
         Record key;
-        std::uint8_t negative_zero_axes = 0;
+        // Low three bits preserve signed zeros. Upper bits select an alternate BCC site.
+        std::uint8_t flags = 0;
         Record original() const noexcept;
     };
     struct Shard {
