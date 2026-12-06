@@ -97,6 +97,8 @@ def run(args):
         encode.append(f'--site-radius-mm={args.site_radius_mm}')
     if args.radius_mm:
         encode.append('--align')
+    if args.morton_entropy:
+        encode.append('--morton-entropy')
     if args.pipeline:
         encode.append('--pipeline')
     if args.scans_per_frame > 1:
@@ -209,7 +211,7 @@ def run(args):
     detail_lags = [done - first for (_, done), (_, first) in zip(times, first_times)]
     def p95(values):
         return 1000 * sorted(values)[math.ceil(.95 * len(values)) - 1]
-    return dict(preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
+    return dict(morton_entropy=args.morton_entropy, preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
                 decoded_map_points=decoded_points, preview_p95_ms=p95(visible_lags),
                 preview_max_ms=1000 * max(visible_lags), detail_decode_p95_ms=p95(detail_lags),
                 network_bytes=network, offered_mbps=8 * network / ready[-1] / 1e6,
@@ -224,6 +226,7 @@ if __name__ == '__main__':
     parser.add_argument('--stride', choices=(13, 19), type=int, default=19)
     parser.add_argument('--samples', type=int, default=128)
     parser.add_argument('--chunk-segments', type=int, default=4)
+    parser.add_argument('--morton-entropy', action='store_true', help='try adaptive range coding for BCC Morton gaps')
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--radius-mm', type=int, default=2)
     parser.add_argument('--grid-mm', type=int, default=8)

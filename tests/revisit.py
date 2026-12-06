@@ -45,6 +45,53 @@ def run(scans, expected, radius=3, record=point, grid=0, group=1, align=False, a
     assert decode(wire) == expected
 
 
+def check_entropy():
+    # A nonuniform spatial density makes adaptive coding profitable. The
+    # zero gap for two distinct tags also exercises repeated Morton keys.
+    rng = random.Random(137)
+    key = 0
+    sample = []
+    def axis(k):
+        return sum(((k >> (3*i)) & 1) << i for i in range(12))
+    for i in range(8192):
+        key += rng.randrange(1, 1 + (1 << (3 + (i // 64) % 8)))
+        coords = tuple(axis(key >> j) * 6 / 1000 for j in range(3))
+        sample.append((*coords, 0))
+        if i % 128 == 0:
+            sample.append((*coords, 1))
+    args = [revisit, '13', '0', '6', '1', '--bcc-neighbors']
+    raw = framed([sample])
+    old = subprocess.check_output(args, input=raw)
+    new = subprocess.check_output([*args, '--morton-entropy'], input=raw)
+    assert new[5] == 2 and len(new) < len(old)
+    decoder = [stream, 'decode', 'map']
+    decoded = subprocess.check_output(decoder, input=new)
+    assert decoded == subprocess.check_output(decoder, input=old)
+    assert set(point.iter_unpack(decoded)) == set(point.iter_unpack(raw[4:]))
+    assert subprocess.check_output(decoder, input=old + new) == decoded * 2
+    # Dense off-grid exceptions share a frame with the entropy-coded grid.
+    dense = [(0.0070001 + i * 0.000001, 0.004001, 0.003001, 3) for i in range(64)]
+    mixed = framed([sample + dense])
+    old_mixed = subprocess.check_output(args, input=mixed)
+    new_mixed = subprocess.check_output([*args, '--morton-entropy'], input=mixed)
+    assert new_mixed[5] == 2
+    assert subprocess.check_output(decoder, input=new_mixed) == subprocess.check_output(decoder, input=old_mixed)
+    tiny = framed([sample[:3]])
+    assert subprocess.check_output([*args, '--morton-entropy'], input=tiny) == subprocess.check_output(args, input=tiny)
+    # The logical dimensions, side length, range prefix and exact termination
+    # are checked even if the outer frame length is self-consistent.
+    prefix = 28 + int.from_bytes(new[24:28], 'little')
+    broken = [new[:24] + b'\xff' * 4 + new[28:], new[:prefix] + b'\x01' + new[prefix+1:],
+              new[:-1], new + b'\x00', new[:-1] + bytes([new[-1] ^ 1])]
+    for wire in broken:
+        wire = wire[:20] + (len(wire) - 24).to_bytes(4, 'little') + wire[24:]
+        assert subprocess.run(decoder, input=wire, capture_output=True, timeout=5).returncode
+    assert subprocess.run([revisit, '13', '0', '6', '--morton-entropy'],
+                          input=b'', capture_output=True).returncode
+
+check_entropy()
+
+
 def exhaustive(scans, radius):
     installed = set()
     for scan in scans:

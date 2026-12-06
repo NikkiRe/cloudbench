@@ -62,8 +62,8 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         preview = json.loads(subprocess.check_output(
             [sys.executable, Path(converter).with_name('preview_transport.py'), encoder, decoder,
              capture, metadata, '--samples', '2', '--scans-per-frame', '2', '--pipeline',
-             '--timestamp-field', 'log_ns', '--site-radius-mm', '8'], timeout=5))
-        assert preview['preview_scans'] == len(scans) and preview['preview_points'] == 6
+             '--timestamp-field', 'log_ns', '--site-radius-mm', '8', '--morton-entropy'], timeout=5))
+        assert preview['morton_entropy'] and preview['preview_scans'] == len(scans) and preview['preview_points'] == 6
         assert preview['received_map_sha256'] == hashlib.sha256(trace.stdout).hexdigest()
         received.write_bytes(send_over_tcp(wire, decoder))
         output = subprocess.check_output(
@@ -101,8 +101,8 @@ def run(converter, paced_replay, encoder, decoder, scorer):
         neighbors = json.loads(subprocess.check_output(ordered, timeout=5))
         assert neighbors['bcc_neighbors'] and neighbors['quality']['matched'] == len(expected)
         assert neighbors['site_cache_mib'] == 1
-        wider = json.loads(subprocess.check_output([*ordered, '--site-radius-mm', '10'], timeout=5))
-        assert wider['site_radius_mm'] == 10 and wider['quality']['matched'] == len(expected)
+        wider = json.loads(subprocess.check_output([*ordered, '--site-radius-mm', '10', '--morton-entropy'], timeout=5))
+        assert wider['morton_entropy'] and wider['site_radius_mm'] == 10 and wider['quality']['matched'] == len(expected)
         concurrent = json.loads(subprocess.check_output([*ordered, '--pipeline'], timeout=5))
         assert concurrent['pipeline'] and not neighbors['pipeline']
         for field in ('quality', 'frames', 'map_points', 'app_bytes', 'network_bytes'):

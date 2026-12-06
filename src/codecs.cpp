@@ -1,4 +1,5 @@
 #include "cloudbench/cloudbench.hpp"
+#include "morton_entropy.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -943,12 +944,71 @@ Decoded unpack_rounded_map(View frame) {
     return decoded;
 }
 
+// Set flag 2 only when coding the large grid lane saves complete frame bytes.
+Bytes try_entropy_frame(Bytes frame) {
+    if (frame[4] != bcc_map && !has_exact_morton(frame[4])) return frame;
+    const auto count = read32(frame, 12);
+    if (count < 256) return frame;
+    auto data = expand(View(frame).subspan(header_size), compact_rounded_prefix_size,
+                       compact_rounded_maximum(count, frame[4]));
+    const auto grid_count = read32(data, 4), grid_size = read32(data, 8);
+    if (grid_count < 256) return frame;
+    constexpr size_t start = compact_rounded_prefix_size + morton_origin_bytes;
+    const size_t key_bytes = grid_size - morton_origin_bytes - grid_count;
+    const auto keys = View(data).subspan(start, key_bytes);
+    morton_entropy::Model model;
+    morton_entropy::Writer writer;
+    size_t pos = 0;
+    for (unsigned i = 0; i < grid_count; ++i) model.gap(writer, read_key_delta(keys, pos));
+    check(pos == key_bytes, "invalid encoder Morton lane");
+    auto coded = writer.finish();
+    data.erase(data.begin() + start, data.begin() + start + key_bytes);
+    auto side = compress(data, 1);
+    if (header_size + 4 + side.size() + coded.size() >= frame.size()) return frame;
+    frame.resize(header_size);
+    frame[5] = 2;
+    put32(frame, 20, 4 + side.size() + coded.size());
+    append32(frame, side.size());
+    frame.insert(frame.end(), side.begin(), side.end());
+    frame.insert(frame.end(), coded.begin(), coded.end());
+    return frame;
+}
+
+Bytes expand_entropy(View payload, uint32_t count, size_t maximum) {
+    check(payload.size() >= 9, "short entropy map");
+    const auto side_size = read32(payload, 0);
+    check(side_size <= payload.size() - 9, "invalid entropy side length");
+    constexpr size_t start = compact_rounded_prefix_size + morton_origin_bytes;
+    auto side = expand(payload.subspan(4, side_size), start, maximum);
+    const auto n = read32(side, 4), grid_size = read32(side, 8);
+    check(n && n <= count && n <= side.size() - start &&
+              grid_size >= morton_origin_bytes + 2 * size_t(n) &&
+              grid_size <= morton_origin_bytes + morton_max_point_bytes * size_t(n),
+          "invalid entropy grid dimensions");
+    const size_t key_bytes = grid_size - morton_origin_bytes - n;
+    check(key_bytes <= maximum - side.size(), "entropy map exceeds original size bound");
+    Bytes data;
+    data.reserve(side.size() + key_bytes);
+    data.insert(data.end(), side.begin(), side.begin() + start);
+    morton_entropy::Reader reader(payload.subspan(4 + side_size));
+    morton_entropy::Model model;
+    for (unsigned i = 0; i < n; ++i) {
+        append_key_delta(data, model.gap(reader));
+        check(data.size() - start <= key_bytes, "oversized entropy key lane");
+    }
+    check(reader.finished() && data.size() - start == key_bytes, "invalid entropy terminator");
+    data.insert(data.end(), side.begin() + start, side.end());
+    return data;
+}
+
 Decoded unpack_compact_rounded_map(View frame) {
     const auto count = read32(frame, 12);
     const auto exact_morton = has_exact_morton(frame[4]);
     const auto bcc = frame[4] == bcc_map || exact_morton;
-    const auto data = expand(frame.subspan(header_size), compact_rounded_prefix_size,
-                             compact_rounded_maximum(count, frame[4]));
+    const auto maximum = compact_rounded_maximum(count, frame[4]);
+    const auto payload = frame.subspan(header_size);
+    const auto data = frame[5] == 2 ? expand_entropy(payload, count, maximum) :
+                      expand(payload, compact_rounded_prefix_size, maximum);
     const auto step = read32(data, 0), grid_count = read32(data, 4), grid_size = read32(data, 8);
     const auto body_size = data.size() - compact_rounded_prefix_size;
     check(step && step <= grid_limit && (!bcc || !(step % 2)) &&
@@ -1014,7 +1074,8 @@ size_t free_slot(std::span<const uint32_t> hashes, size_t hash, uint32_t empty =
 size_t frame_size(View f) {
     check(f.size() >= header_size && f[0] == 'C' && f[1] == 'L' &&
               f[2] == 'D' && f[3] == 1 && f[4] <= bcc_blocks_map &&
-              (f[5] == 0 || (grid_method(f[4]) && f[5] == 1)) && !f[6] &&
+              (f[5] == 0 || (grid_method(f[4]) && f[5] == 1) ||
+               ((f[4] == bcc_map || has_exact_morton(f[4])) && f[5] == 2)) && !f[6] &&
               !f[7],
           "bad frame header");
     unsigned stride = read32(f, 8), n = read32(f, 12), k = read32(f, 16),
@@ -1386,6 +1447,7 @@ Bytes MapUpdateEncoder::encode(Block block) {
         frame = pack_morton_map(updates);
     if (frame.empty())
         frame = MillimeterCodec{}.encode({updates, record_size});
+    if (entropy_coding) frame = try_entropy_frame(std::move(frame));
     // Independent shards avoid temporarily doubling the whole table on growth.
     for (size_t index = 0; index < seen.size(); ++index) {
         auto &shard = seen[index];

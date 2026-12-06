@@ -81,6 +81,8 @@ def replay(args, counts, timing, restored, frame_counts=None):
         encode.append(f'--align-range-mm={args.align_range_mm}')
     if args.site_radius_mm is not None:
         encode.append(f'--site-radius-mm={args.site_radius_mm}')
+    if args.morton_entropy:
+        encode.append('--morton-entropy')
     if args.pipeline:
         encode.append('--pipeline')
     if args.site_cache_mib is not None:
@@ -153,7 +155,7 @@ def replay(args, counts, timing, restored, frame_counts=None):
         'scans': len(counts), 'observations': total, 'map_points': received,
         'radius_mm': args.radius_mm, 'grid_mm': args.grid_mm, 'bcc': args.bcc,
         'bcc_compact': args.bcc_compact, 'bcc_blocks': args.bcc_blocks,
-        'pipeline': args.pipeline, 'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib, 'site_radius_mm': args.site_radius_mm,
+        'pipeline': args.pipeline, 'morton_entropy': args.morton_entropy, 'bcc_neighbors': args.bcc_neighbors, 'site_cache_mib': args.site_cache_mib, 'site_radius_mm': args.site_radius_mm,
         'align': alignment, 'align_yaw': args.align_yaw,
         'align_range_mm': (args.align_range_mm or args.radius_mm) if alignment else 0,
         'scans_per_frame': args.scans_per_frame, 'flush_ms': args.flush_ms, 'flush_points': args.flush_points,
@@ -245,6 +247,7 @@ def main():
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane for collision exceptions')
     parser.add_argument('--site-radius-mm', type=int, help='maximum displacement for alternate BCC sites (default: grid step)')
+    parser.add_argument('--morton-entropy', action='store_true', help='try adaptive range coding for BCC Morton gaps')
     parser.add_argument('--pipeline', action='store_true', help='overlap scan matching with ordered frame packing')
     parser.add_argument('--site-cache-mib', type=int,
                         help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
@@ -287,6 +290,8 @@ def main():
     args.bcc_blocks = args.bcc_blocks or args.bcc_neighbors
     args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact
+    if args.morton_entropy and not args.bcc:
+        parser.error("--morton-entropy requires BCC")
     validate_network_options(parser, args)
     channel_bps = args.channel_mbps * 1e6
     if (args.rate is not None and args.rate <= 0) or not math.isfinite(channel_bps) or channel_bps <= 0:

@@ -112,7 +112,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
            cycle_seconds=15, peak_seconds=2, bcc=False, bcc_compact=False, bcc_blocks=False, bcc_neighbors=False,
            mss=TCP_MSS,
            packet_overhead=PACKET_OVERHEAD,
-           summary_only=False, site_cache_mib=None, pipeline=False):
+           summary_only=False, site_cache_mib=None, pipeline=False, morton_entropy=False):
     bcc_neighbors = bcc_neighbors or mode == 'map-bcc-neighbors'
     bcc_blocks = bcc_neighbors or bcc_blocks or mode == 'map-bcc-blocks'
     bcc_compact = bcc_compact or bcc_blocks or mode == 'map-bcc-compact'
@@ -311,6 +311,8 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                 encode.append(str(grid_mm))
             if revisit:
                 encode = [revisit, '13', str(radius_mm), str(grid_mm or 0), str(group), str(flush_ms)]
+                if morton_entropy:
+                    encode.append("--morton-entropy")
                 if pipeline:
                     encode.append('--pipeline')
                 if align:
@@ -377,7 +379,7 @@ def runner(seconds, mode, stream, observations, stride, batch, novel, fixed_rate
                       'cycle_seconds': None if fixed_rate else cycle_seconds,
                       'peak_seconds': None if fixed_rate else peak_seconds,
                       'grid_mm': grid_mm, 'bcc': bcc, 'bcc_compact': bcc_compact, 'bcc_blocks': bcc_blocks,
-                      'bcc_neighbors': bcc_neighbors, 'site_cache_mib': site_cache_mib, 'pipeline': pipeline,
+                      'bcc_neighbors': bcc_neighbors, 'site_cache_mib': site_cache_mib, 'pipeline': pipeline, 'morton_entropy': morton_entropy,
                       'radius_mm': radius_mm, 'scans_per_frame': group,
                       'align': bool(align or align_range_mm), 'align_range_mm': align_range_mm,
                       'shift_mm': shift_mm if revisit else None,
@@ -398,6 +400,7 @@ def main():
     parser.add_argument('--bcc', action='store_true', help='use a body-centered grid in revisit mode')
     parser.add_argument('--bcc-compact', action='store_true',
                         help='use BCC and try a compact exact lane in revisit mode')
+    parser.add_argument('--morton-entropy', action='store_true', help='try adaptive range coding for BCC Morton gaps')
     parser.add_argument('--pipeline', action='store_true', help='overlap scan matching and frame packing in revisit mode')
     parser.add_argument('--site-cache-mib', type=int,
                         help='maximum BCC neighbor coordinate cache in MiB (default 128, zero disables)')
@@ -455,6 +458,8 @@ def main():
         parser.error(f'{args.mode} requires grid-mm')
     if args.grid_mm is not None and args.mode not in (*grid_modes, 'revisit'):
         parser.error('grid-mm requires a grid mode or revisit')
+    if args.morton_entropy and (args.mode != 'revisit' or not args.bcc):
+        parser.error('--morton-entropy requires revisit mode and BCC')
     if args.bcc and args.mode != 'revisit':
         parser.error('--bcc requires revisit mode')
     if (args.bcc or args.mode in grid_modes[1:]) and (not args.grid_mm or args.grid_mm % 2):
@@ -487,7 +492,7 @@ def main():
            cycle_seconds=args.cycle_seconds, peak_seconds=args.peak_seconds, bcc=args.bcc,
            bcc_compact=args.bcc_compact, bcc_blocks=args.bcc_blocks, bcc_neighbors=args.bcc_neighbors,
            mss=args.mss, packet_overhead=args.packet_overhead_bytes, summary_only=args.summary_only,
-           site_cache_mib=args.site_cache_mib, pipeline=args.pipeline)
+           site_cache_mib=args.site_cache_mib, pipeline=args.pipeline, morton_entropy=args.morton_entropy)
 
 
 if __name__ == '__main__':

@@ -90,7 +90,7 @@ class BatchPacker {
 } // namespace
 
 int main(int argc, char **argv) try {
-    bool pipeline = false;
+    bool pipeline = false, entropy = false;
     bool align = false;
     bool align_yaw = false;
     bool frame_events = false;
@@ -109,7 +109,9 @@ int main(int argc, char **argv) try {
     constexpr std::string_view flush_points_option = "--flush-points=";
     while (argc > 4) {
         const std::string_view option(argv[argc - 1]);
-        if (option == "--pipeline" && !pipeline) {
+        if (option == "--morton-entropy" && !entropy) {
+            entropy = true;
+        } else if (option == "--pipeline" && !pipeline) {
             pipeline = true;
         } else if (option == "--align" && !align) {
             align = true;
@@ -150,7 +152,7 @@ int main(int argc, char **argv) try {
     if (argc < 4 || argc > 6)
         throw std::invalid_argument(
             "cloudrevisit STRIDE RADIUS_MM GRID_MM [SCANS_PER_FRAME [FLUSH_MS]] "
-            "[--pipeline] [--site-cache-mib=N] [--site-radius-mm=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
+            "[--pipeline] [--morton-entropy] [--site-cache-mib=N] [--site-radius-mm=N] [--first-frame-scans=N] [--flush-points=N] [--align|--align-yaw] [--align-range-mm=MM] "
             "[--frame-events[=scan]] [--bcc|--bcc-compact|--bcc-blocks|--bcc-neighbors]");
     const auto stride = parse(argv[1]);
     if (stride != 13 && stride != 19)
@@ -164,6 +166,9 @@ int main(int argc, char **argv) try {
     RevisitEncoder encoder(parse(argv[2]), parse(argv[3]), align || align_yaw || alignment_range,
                            alignment_range, packing, align_yaw,
                            site_cache_mib.value_or(MapUpdateEncoder::default_site_cache_mib));
+    if (entropy && !bcc && !bcc_compact && !bcc_blocks && !neighbors)
+        throw std::invalid_argument("Morton entropy coding requires BCC");
+    encoder.set_entropy_coding(entropy);
     if (site_radius_mm)
         encoder.set_neighbor_radius_mm(*site_radius_mm);
     const auto scans_per_frame = argc >= 5 ? parse(argv[4]) : 1;

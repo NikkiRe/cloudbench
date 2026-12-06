@@ -89,9 +89,12 @@ class MapUpdateEncoder {
     // Changes the maximum displacement to an alternate site. The initial BCC
     // rounding still has its ordinary covering radius. Configure before encoding.
     void set_neighbor_radius_mm(std::uint32_t);
+    // Optional BCC frame flag. Both peers must support Morton entropy coding.
+    void set_entropy_coding(bool enabled) { entropy_coding = enabled; }
     Bytes encode(Block);
 
   private:
+    bool entropy_coding = false;
     using Record = std::array<std::uint8_t, record_size>;
     struct Hash {
         std::size_t operator()(const Record &) const noexcept;
