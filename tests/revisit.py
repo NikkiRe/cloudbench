@@ -262,6 +262,20 @@ with tempfile.TemporaryDirectory() as work:
     assert rows['3', '1']['input_duration_s'] == '0.1'
     selected = json.loads(pick.stderr.split('recommended profile ', 1)[1])
     assert (selected['radius_mm'], selected['scans_per_frame'], selected['align_yaw']) == (3, 1, True)
+    # With all distinct observations in the reference, the shorter fuzzy frame
+    # omits a valid point. The quality objective should select the exact profile.
+    quality_sweep = [*command, '--fused-reference', directory / 'capture',
+                     '--timestamp-field', 'timebase', '--scans-per-frame', '1',
+                     '--radius-mm', '0', '3']
+    def selection(*options):
+        run = subprocess.run([*quality_sweep, *options], capture_output=True, text=True, check=True)
+        return json.loads(run.stderr.split('recommended profile ', 1)[1])
+    fastest = selection('--recommend')
+    faithful = selection('--recommend-quality')
+    assert fastest['radius_mm'] == 3 and fastest['collision_fraction'] > 0
+    assert faithful['radius_mm'] == 0 and faithful['collision_fraction'] == 0
+    assert selection('--recommend-quality', '--max-network-mbps',
+                     str(fastest['modeled_network_mbps']))['radius_mm'] == 3
     split = subprocess.check_output(
         [*command, '--radius-mm', '3', '--scans-per-frame', '2', '--first-frame-scans', '1',
          '--timestamp-field', 'timebase', '--max-p95-ms', '20'], text=True)

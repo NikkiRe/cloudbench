@@ -216,7 +216,10 @@ def measure(args, counts, work, scorer, reference, timing):
                     encoded / input_seconds, decoded / input_seconds, first_frame_ms, scan_p95]
         passed = len(failed) == previous_failures
         if args.recommend and passed:
-            rank = (p95, collisions if collisions is not None else 0, rate)
+            if args.recommend_quality:
+                rank = (collisions, p95, rate)
+            else:
+                rank = (p95, collisions if collisions is not None else 0, rate)
             if recommended is None or rank < recommended[0]:
                 recommended = rank, {
                     'radius_mm': radius, 'grid_mm': grid, 'scans_per_frame': group,
@@ -287,10 +290,15 @@ def main():
                         help='require each measured codec to finish within the capture duration')
     parser.add_argument('--recommend', action='store_true',
                         help='recommend the lowest P95 setting that fits the channel and all thresholds')
+    parser.add_argument('--recommend-quality', action='store_true',
+                        help='minimize the measured collision fraction within all limits, then minimize P95')
     parser.add_argument('--max-rss-mib', type=float,
                         help='fail if either codec process exceeds this peak RSS in MiB')
     add_network_options(parser)
     args = parser.parse_args()
+    if args.recommend_quality and not args.fused_reference:
+        parser.error('--recommend-quality requires --fused-reference')
+    args.recommend = args.recommend or args.recommend_quality
     args.bcc_compact = args.bcc_compact or args.bcc_blocks
     args.bcc = args.bcc or args.bcc_compact
     validate_network_options(parser, args)

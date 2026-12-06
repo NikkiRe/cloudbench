@@ -206,6 +206,8 @@ python3 tools/revisit_replay.py build/cloudrevisit build/cloudstream \
 
 С флагом `--recommend` процесс выбирает минимальную P95 среди профилей, которые укладываются в канал и остальные заданные пороги. В `stderr` выводится JSON выбранных настроек, в CSV остаются все прогоны с полем `within_limits`.
 
+Для выбора по точности используйте `--recommend-quality` с `--fused-reference`. Среди прошедших те же ограничения профилей стенд минимизирует долю пропусков и лишних точек, при равенстве выбирает меньшую P95, затем меньший поток. Включите в перебор `--radius-mm 0 2 3`, чтобы проверить сохранение каждой уникальной исходной позиции с тегом. Нулевой радиус отключает приблизительное сопоставление между сканами. Заданная сетка по-прежнему округляет координаты.
+
 ```bash
 python3 tools/revisit_replay.py build/cloudrevisit build/cloudstream \
   observations.bin observations.json --timestamp-field timebase --bcc-compact \
