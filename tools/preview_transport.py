@@ -175,7 +175,7 @@ def run(args):
         encode.append('--morton-entropy')
     if args.pipeline:
         encode.append('--pipeline')
-    if args.flush_on_idle_link_ms:
+    if args.flush_on_idle_link_ms or args.startup_group_scans:
         encode.append('--flush-markers')
     if args.idle_flush_ms:
         encode.append(f'--idle-flush-ms={args.idle_flush_ms}')
@@ -218,7 +218,11 @@ def run(args):
                 publish(previews, (i + 1, kind, data))
                 codec.stdin.write(COUNT.pack(count))
                 codec.stdin.write(scan)
-                if args.flush_on_idle_link_ms:
+                if args.startup_group_scans and i + 1 == args.startup_group_scans:
+                    # Close the first full group on the same scan for files and live inputs.
+                    codec.stdin.write(COUNT.pack(0xffffffff))
+                    last_request = time.monotonic()
+                elif args.flush_on_idle_link_ms and i + 1 > args.startup_group_scans:
                     now = time.monotonic()
                     with activity_lock:
                         last_write = last_detail_write
@@ -295,6 +299,7 @@ def run(args):
                     job.add_done_callback(lambda _: wake.set())
                 pacer = TcpPacer(2_000_000, args.mss, args.packet_overhead_bytes)
                 network = map_points = compressed_previews = 0
+                detail_payload = preview_payload = record_headers = 0
                 first_times = []
                 current = None
                 try:
@@ -322,6 +327,11 @@ def run(args):
                             kind = DETAIL if current else END_FRAME
                             if not current:
                                 current = None
+                        if kind in (DETAIL, END_FRAME):
+                            detail_payload += len(data)
+                        else:
+                            preview_payload += len(data)
+                        record_headers += HEADER.size
                         network += pacer.send(sender, HEADER.pack(kind, stamp, len(data)) + data, include_ack=True)
                         if kind in (DETAIL, END_FRAME) and args.flush_on_idle_link_ms:
                             with activity_lock:
@@ -377,12 +387,15 @@ def run(args):
                 detail_worst_gap_from_scan=previous_scan, detail_worst_gap_to_scan=next_scan, ramp_scans=args.ramp_scans, idle_flush_ms=args.idle_flush_ms,
                 flush_on_idle_link_ms=args.flush_on_idle_link_ms, sender_flush_requests=requests,
                 detail_buffer_mib=args.detail_buffer_mib, detail_buffer_peak_bytes=details.peak,
-                detail_groups=len(groups), split_grid_points=args.split_grid_points,
+                startup_group_scans=args.startup_group_scans, detail_groups=len(groups), split_grid_points=args.split_grid_points,
                 compact_preview=args.compact_preview, morton_entropy=args.morton_entropy,
                 preview_points=preview_points, preview_scans=len(lags), detail_frames=len(times),
                 decoded_map_points=decoded_points, preview_p95_ms=p95(visible_lags),
                 preview_max_ms=1000 * max(visible_lags), detail_decode_p95_ms=p95(detail_lags),
-                network_bytes=network, offered_mbps=8 * network / ready[-1] / 1e6,
+                source_duration_s=ready[-1], byte_budget=math.floor(ready[-1] * 250000),
+                detail_payload_bytes=detail_payload, preview_payload_bytes=preview_payload,
+                mux_header_bytes=record_headers, modeled_transport_bytes=network-detail_payload-preview_payload-record_headers,
+                detail_drain_ms=1000 * max(0., times[-1][1] - ready[-1]), network_bytes=network, offered_mbps=8 * network / ready[-1] / 1e6,
                 received_map_sha256=dhash.hex(), **({'group_counts': group_counts} if args.include_group_counts else {}))
 
 
@@ -405,6 +418,7 @@ if __name__ == '__main__':
     parser.add_argument('--flush-on-idle-link-ms', type=int, help='request an early group after this long without sending detailed data')
     parser.add_argument('--idle-flush-ms', type=int, help='flush buffered map points when complete scans stop arriving (POSIX)')
     parser.add_argument('--max-detail-gap-ms', type=float, help='maximum pause including startup at the detail decoder')
+    parser.add_argument('--startup-group-scans', type=int, default=0, help='send the first scan immediately, then keep the other startup scans together before using link-idle hints')
     parser.add_argument('--ramp-scans', action='store_true', help='double the initial group size from one scan to the configured cap')
     parser.add_argument('--pipeline', action='store_true')
     parser.add_argument('--radius-mm', type=int, default=2)
@@ -418,6 +432,8 @@ if __name__ == '__main__':
     parser.add_argument('--max-preview-p95-ms', type=float)
     add_network_options(parser)
     args = parser.parse_args()
+    if args.startup_group_scans and (args.ramp_scans or not 2 <= args.startup_group_scans <= args.scans_per_frame):
+        parser.error('startup-group-scans must be between 2 and scans-per-frame, without ramp-scans')
     if args.input_rate is not None and args.input_rate <= 0:
         parser.error('input-rate must be positive')
     validate_network_options(parser, args)

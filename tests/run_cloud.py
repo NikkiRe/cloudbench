@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory() as work:
     src = root / 'test.csv'
     src.write_text('x,y,z,tag\n' + ''.join(','.join(map(str, r)) + '\n' for r in rows))
     first = run(src, 'csv', '--check-input', '--export-ply')
+    assert first['profile'] == 'balanced' and first['requested_profile'] == 'auto'
     assert first['mode'] == 'offline' and first['channel_fit'] is None and first['geometry_fit']
     assert first['geometry']['matched'] == first['decoded_map_points'] == 3 and first['observations'] == 4
     assert (root/'csv/map.cld').stat().st_size == first['encoded_bytes']
@@ -62,3 +63,22 @@ with tempfile.TemporaryDirectory() as work:
     assert not t['channel_fit']
     r = run(root/'csv/input.xyz13','mismatch','--reference-map',root/'plain/restored.xyz13',status=1)
     assert not r['geometry_fit']
+
+    # Dense short replay: select by input shape and time, independent of file name.
+    scan = ref.read_bytes() * 400
+    raw.write_bytes(scan * 8)
+    def manifest(count):
+        (root/'cloud.bin.json').write_text(json.dumps({'stride': 13, 'frames': [
+            {'timebase': 1000000000 + i * 50000000, 'count': 1200} for i in range(count)]}))
+    manifest(8)
+    t = run(raw, 'short', '--check-input')
+    assert t['profile'] == 'compact-start' and t['startup_group_scans'] == 8
+    assert t['geometry_fit'] and t['geometry']['matched'] == 3 and t['preview_scans'] == 8
+    assert t['byte_budget'] == 87500 and t['network_bytes'] <= t['byte_budget']
+    assert t['network_bytes'] == sum(t[k] for k in (
+        'detail_payload_bytes', 'preview_payload_bytes', 'mux_header_bytes', 'modeled_transport_bytes'))
+    assert t['detail_drain_ms'] >= 0
+    assert run(raw, 'explicit', '--profile', 'balanced')['ramp_scans']
+    raw.write_bytes(scan * 9)
+    manifest(9)
+    assert run(raw, 'longer')['profile'] == 'balanced'

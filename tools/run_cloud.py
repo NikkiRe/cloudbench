@@ -23,7 +23,18 @@ PLY_TYPES = dict(char='b', int8='b', uchar='B', uint8='B', short='h', int16='h',
                  ushort='H', uint16='H', int='i', int32='i', uint='I', uint32='I',
                  float='f', float32='f', double='d', float64='d')
 # grid mm, scans per group, grid points per part, preview samples, TCP segments per part
-PROFILES = {'balanced': (6, 20, 12000, 128, 1), 'hangar': (14, 64, 24000, 16, 4)}
+PROFILES = {'balanced': (6, 20, 12000, 128, 1), 'hangar': (14, 64, 24000, 16, 4),
+            'compact-start': (12, 20, 24000, 128, 4)}
+STARTUP_SCANS = 8
+
+
+def select_profile(requested, scans, duration, observations):
+    if requested != 'auto':
+        return requested
+    if (duration is not None and 2 <= scans <= STARTUP_SCANS and duration <= 1.0
+            and observations * XYZ.size > duration * 250000):
+        return 'compact-start'
+    return 'balanced'
 
 
 def point(values):
@@ -192,22 +203,24 @@ def run(a):
     if not a.rate and not recorded and len(frames) > 1 and any(
             'timebase' in f or 'log_ns' in f for f in frames):
         raise ValueError('capture time is incomplete or has zero duration; use --rate for a simulation')
-    grid, group, parts, samples, chunks = PROFILES[a.profile]
+    duration = capture_timing(counts, a.rate, stamp, info)[1][-1] if a.rate or recorded else None
+    profile = select_profile(a.profile, len(counts), duration, n)
+    grid, group, parts, samples, chunks = PROFILES[profile]
     restored = out / 'restored.xyz13'
-    report = dict(source=src.name, observations=n, profile=a.profile,
+    report = dict(source=src.name, observations=n, requested_profile=a.profile, profile=profile, grid_mm=grid,
                   geometry_reference=('unique input XYZ+tag' if a.check_input else
                                       str(a.reference_map) if a.reference_map else 'not supplied'),
                   channel_fit=None)
     verify = a.check_input or a.reference_map is not None
     group_counts = []
     if a.rate or recorded:
-        capture_timing(counts, a.rate, stamp, info)
         cmd = [sys.executable, HERE / 'preview_transport.py', encoder, decoder, binary, metadata,
                '--stride', str(stride), '--radius-mm', '0', '--grid-mm', str(grid), '--site-radius-mm', '8',
                '--scans-per-frame', str(group), '--split-grid-points', str(parts), '--samples', str(samples),
-               '--chunk-segments', str(chunks), '--pipeline', '--morton-entropy', '--ramp-scans',
+               '--chunk-segments', str(chunks), '--pipeline', '--morton-entropy',
                '--idle-flush-ms', '250', '--flush-on-idle-link-ms', '350', '--detail-buffer-mib', '8',
                '--compact-preview', '--mss', '1448', '--packet-overhead-bytes', '64', '--decoded-map', restored]
+        cmd += ['--startup-group-scans', str(STARTUP_SCANS)] if profile == 'compact-start' else ['--ramp-scans']
         cmd += ['--input-rate', str(a.rate)] if a.rate else ['--timestamp-field', stamp]
         print(f'Replaying {n:,} observations over loopback TCP…', file=sys.stderr, flush=True)
         if verify:
@@ -274,7 +287,8 @@ def main():
     p.add_argument('source', type=Path)
     p.add_argument('--out', type=Path, help='new or empty output directory (default: create one)')
     p.add_argument('--build-dir', type=Path, default=HERE.parent / 'build')
-    p.add_argument('--profile', choices=PROFILES, default='balanced')
+    p.add_argument('--profile', choices=('auto', *PROFILES), default='auto',
+                   help='auto uses compact-start for short bandwidth-constrained captures, balanced otherwise')
     p.add_argument('--rate', type=int, help='explicitly simulate input at this many observations/s')
     p.add_argument('--metadata', type=Path, help='scan manifest for packed binary input')
     p.add_argument('--stride', type=int, choices=(13, 19), help='packed binary record size')
